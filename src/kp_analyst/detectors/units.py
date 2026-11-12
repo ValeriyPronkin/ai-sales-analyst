@@ -98,8 +98,8 @@ def normalize_discounts(lines: Iterable[dict[str, Any]]) -> list[NormEvent]:
     # Решение по дню склада: True — доли, False — проценты, None — строк мало (решают соседние дни)
     verdict: dict[tuple[str, str], bool | None] = {}
     for key, day_recs in by_day.items():
-        small = sum(1 for r in day_recs if 0 < float(r["discount_pct"]) < 1)
-        verdict[key] = None if len(day_recs) < MIN_LINES else small / len(day_recs) >= STABLE_SHARE
+        n_small = sum(1 for r in day_recs if 0 < float(r["discount_pct"]) < 1)
+        verdict[key] = None if len(day_recs) < MIN_LINES else n_small / len(day_recs) >= STABLE_SHARE
     days_by_wh: dict[str, list[str]] = defaultdict(list)
     for wh, day in sorted(verdict):
         days_by_wh[wh].append(day)
