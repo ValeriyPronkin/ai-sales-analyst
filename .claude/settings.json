@@ -39,6 +39,7 @@
       "Bash(git push --force*)",
       "Bash(git push * --delete*)",
       "Bash(git push * --mirror*)",
+      "Bash(git push * --no-verify*)",
       "Bash(git reset --hard*)",
       "Bash(rm -rf *)",
       "Read(./.env)",
