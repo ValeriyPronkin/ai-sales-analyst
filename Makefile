@@ -13,10 +13,10 @@ run: install
 build: install
 	uv run python -m kp_analyst.etl.build
 
-## Прогон кейсов eval/cases.toml через агента (модель по умолчанию; без расходов — KP_PROVIDER=mock).
+## Прогон кейсов eval/cases.toml через агента (провайдер — как у сервиса: KP_PROVIDER из .env или default_provider).
 ## Отчёт — build/eval/latest.json. Один кейс: make eval ONLY=O-01
 eval: install
-	uv run $(if $(wildcard .env),--env-file .env,) python -m kp_analyst.evaluation $(if $(ONLY),--only $(ONLY),) $(if $(KP_PROVIDER),--provider $(KP_PROVIDER),)
+	uv run $(if $(wildcard .env),--env-file .env,) python -m kp_analyst.evaluation $(if $(ONLY),--only $(ONLY),)
 
 ## Всё, что проверяет CI, кроме смоука в Docker
 check: lint types test stubs third-party secrets

@@ -8,17 +8,19 @@
 
 ## Запуск с нуля
 
-Нужны Python 3.11+, [uv](https://docs.astral.sh/uv/) и `make`. Для запуска в контейнере — Docker с Compose v2.
+Нужны Python 3.11+, [uv](https://docs.astral.sh/uv/) и `make`. Для `make check` — ещё
+[gitleaks](https://github.com/gitleaks/gitleaks). Для запуска в контейнере — Docker с Compose v2.
 
-1. **Код и данные.** Выгрузки заказчика в git нет. Положите `sales.db` в `task/data/`: она только читается, проект её
-   не меняет.
-2. **Ключ модели.** `cp .env.example .env` и впишите `DEEPSEEK_API_KEY`. Без ключа впишите `KP_PROVIDER=mock`:
-   тогда сеть не нужна, но ответ всегда один — итог выручки (проверка, что всё собрано).
+1. **Данные.** Выгрузка Партнёра уже лежит в репозитории: `task/data/sales.db`. Она только читается, проект её
+   не меняет. Новый кусок выгрузки: `make build KP_SOURCES=task/data/sales.db:путь/к/куску.db`.
+2. **Ключ модели.** `cp .env.example .env` и впишите `DEEPSEEK_API_KEY`. Без ключа добавьте в `.env` строку
+   `KP_PROVIDER=mock`: тогда сеть не нужна, но ответ всегда один — итог выручки (проверка, что всё собрано).
+   `make run` и `make eval` берут провайдера из `.env` одинаково.
 3. **Запуск:**
 
    ```sh
    make build    # собрать build/clean.db из task/data/sales.db (~5 с)
-   make run      # поставить зависимости и поднять сервис
+   make run      # поставить зависимости и поднять сервис; другой порт — make run PORT=8777
    ```
 
 4. Откройте **http://localhost:8000**, задайте вопрос, например «Сколько Самара наторговала в марте 2026?».
@@ -38,7 +40,7 @@ docker compose up --build    # затем http://localhost:8000
 
 ```sh
 curl http://localhost:8000/health
-# {"status":"ok",...,"llm_key_present":true,"data_ready":true}
+# {"status":"ok",...,"llm_key_present":true,"data_ready":true}   (с mock ключа нет: llm_key_present false)
 
 curl -X POST http://localhost:8000/ask -H 'content-type: application/json' \
   -d '{"question":"Какая выручка в Казани за март 2025?"}'
@@ -66,7 +68,8 @@ make eval ONLY=O-01    # один кейс
 ```
 
 Раннер задаёт вопрос агенту и проверяет числа в ответе по диапазонам кейса. Отчёт с ответом, временем и ценой —
-`build/eval/latest.json`. Сейчас в машиночитаемом виде один кейс; остальные из `eval/open.md` добавляются вместе
+`build/eval/latest.json`. `make eval` завершается с кодом 0, даже если кейсы не засчитаны: порога пока нет. С порогом —
+`uv run python -m kp_analyst.evaluation --min-accuracy 0.8`, ниже порога код 1. Сейчас в машиночитаемом виде один кейс; остальные из `eval/open.md` добавляются вместе
 с метриками. Порог точности фиксируется после пересчёта эталонов (D-10).
 
 ## Модели и расходы

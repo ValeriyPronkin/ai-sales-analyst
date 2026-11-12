@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from collections.abc import Callable
@@ -271,7 +272,8 @@ def demo_mock_reply(messages: list[dict[str, Any]]) -> ChatResponse:
 
 
 def build_agent(provider_name: str | None = None) -> Agent:
-    """Агент из конфига. Провайдер mock — детерминированный ответ без сети (demo_mock_reply)."""
+    """Агент из конфига. Провайдер: аргумент → KP_PROVIDER → default_provider. mock — ответ без сети."""
+    provider_name = provider_name or os.environ.get("KP_PROVIDER") or None
     config = load_config()
     mock = MockProvider(demo_mock_reply) if config.provider(provider_name).kind == "mock" else None
     return Agent(LLM(config, provider_name=provider_name, provider=mock))
