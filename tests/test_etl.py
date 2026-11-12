@@ -17,9 +17,7 @@ from kp_analyst.etl.normalize import Dictionaries, StatusRules, norm_key, parse_
 
 DICTS = Dictionaries(
     regions={
-        norm_key(v): c
-        for c, vs in {"Альфа": ["Альфа", "г. Альфа", "ALFA"], "Бета": ["Бета"]}.items()
-        for v in vs
+        norm_key(v): c for c, vs in {"Альфа": ["Альфа", "г. Альфа", "ALFA"], "Бета": ["Бета"]}.items() for v in vs
     },
     status=StatusRules(frozenset({1, 2, 3}), frozenset({5}), frozenset({9}), empty_is_revenue=True),
 )
@@ -108,9 +106,7 @@ def test_dates_duplicates_and_regions(tmp_path: Path) -> None:
     )
     out = tmp_path / "clean.db"
     build([src], out, DICTS)
-    assert q(out, "SELECT order_date, month FROM sales WHERE order_id='A' AND line_no=1") == [
-        ("2025-02-15", "2025-02")
-    ]
+    assert q(out, "SELECT order_date, month FROM sales WHERE order_id='A' AND line_no=1") == [("2025-02-15", "2025-02")]
     by_region = dict(q(out, "SELECT region, revenue FROM v_revenue_month_region"))
     assert by_region == {"Альфа": 100, "Бета": 50, "не определён": 27}
     f = findings(out)
