@@ -76,4 +76,5 @@ def test_region_caveat_does_not_claim_no_effect(tmp_path: Path, clean_db: Path) 
     (note,) = [c for c in r.passport.caveats if "CRM" in c]
     assert "могут относиться к любому региону" in note and "до 26 369 ₽" in note
     whole = query(month_from="2025-02", month_to="2025-02", db=clean_db)
-    assert any(c.startswith("В периоде по всей выгрузке: продажи клиентов") for c in whole.passport.caveats)
+    # срез без региона считает строки без региона сам (D-39); находка без строк в него не попадает
+    assert not any("CRM" in c for c in whole.passport.caveats)

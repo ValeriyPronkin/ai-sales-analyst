@@ -421,7 +421,10 @@ def _caveats(
                 f"{share:.1%} суммы — строки с пустым статусом; считаем их отгрузками (D-20, уточняется у ИТ)."
             )
     notes.extend(_scale_notes(conn, where_sql, params))
-    dq_where, dq_params = ["class NOT IN ('scale_fixed', 'scale_suspect', 'data_gap')"], []
+    notes.extend(_slice_dq(conn, where_sql, params, by_region))
+    # Остальное — из находок ETL: регион не известен (в срезе по региону эти продажи нельзя ни учесть, ни исключить)
+    # и строки без даты (их нельзя отнести ни к одному периоду). Остальные классы — по срезу выше (D-39).
+    dq_where, dq_params = ["class IN ('client_not_in_crm', 'unknown_value', 'date_unparsed')"], []
     if month_from:
         dq_where.append("(period IS NULL OR period >= ?)")
         dq_params.append(month_from)
@@ -433,16 +436,50 @@ def _caveats(
         "GROUP BY class ORDER BY SUM(amount) DESC",
         dq_params,
     ):
-        text = DQ_CLASS_TEXT.get(cls, cls)
         rub = f"{amount:,.0f}".replace(",", " ")
-        if by_region and cls in REGION_UNKNOWN_CLASSES:
-            # Регион этих продаж не известен: утверждать «на выбранный регион не влияет» нельзя.
-            notes.append(
-                f"{REGION_UNKNOWN_CLASSES[cls]} за период — {n} строк на {rub} ₽: регион у них не известен, они могут "
-                f"относиться к любому региону, в том числе к выбранному. Итог может быть больше, до {rub} ₽."
-            )
+        if cls in REGION_UNKNOWN_CLASSES:
+            if by_region:
+                # Регион этих продаж не известен: утверждать «на выбранный регион не влияет» нельзя.
+                notes.append(
+                    f"{REGION_UNKNOWN_CLASSES[cls]} за период — {n} строк на {rub} ₽: регион у них не известен, они "
+                    f"могут относиться к любому региону, в том числе к выбранному. Итог может быть больше, до {rub} ₽."
+                )
         else:
-            notes.append(f"В периоде по всей выгрузке: {text} — {n} строк на {rub} ₽.")
+            notes.append(f"По всей выгрузке: {DQ_CLASS_TEXT.get(cls, cls)} — {n} строк на {rub} ₽.")
+    return notes
+
+
+def _slice_dq(conn: sqlite3.Connection, where_sql: str, params: list[Any], by_region: bool) -> list[str]:
+    """Проблемы качества данных в самом срезе (I-14, D-39): по пометкам строк, а не по всей выгрузке."""
+    dup_n, dup_amt, conflict, dmy_n, dmy_amt, noreg_n, noreg_amt = conn.execute(
+        "SELECT COALESCE(SUM(s.dup_dropped), 0), COALESCE(SUM(s.dup_amount), 0), "
+        "COALESCE(SUM(s.dup_conflict > 0), 0), COALESCE(SUM(s.date_dmy), 0), "
+        "COALESCE(SUM(CASE WHEN s.date_dmy = 1 THEN s.amount END), 0), "
+        "COALESCE(SUM(s.region IS NULL), 0), COALESCE(SUM(CASE WHEN s.region IS NULL THEN s.amount END), 0) "
+        f"FROM sales s WHERE {where_sql}",
+        params,
+    ).fetchone()
+    all_status = where_sql.replace("s.in_revenue = 1", "1 = 1", 1)
+    unk_n, unk_amt = conn.execute(
+        f"SELECT COUNT(*), COALESCE(SUM(s.amount), 0) FROM sales s WHERE {all_status} AND s.status_class = 'unknown'",
+        params,
+    ).fetchone()
+    notes = []
+    if dup_n:
+        notes.append(f"В срезе: дубли строк выгрузки исключены — {dup_n} строк на {_rub(dup_amt)} ₽.")
+    if conflict:
+        notes.append(
+            f"В срезе: {conflict} строк с одним ключом и разным содержимым в выгрузке — оставлена одна версия."
+        )
+    if unk_n:
+        notes.append(f"В срезе: {unk_n} строк на {_rub(unk_amt)} ₽ с неизвестным статусом — в выручку не включены.")
+    if noreg_n and not by_region:
+        notes.append(
+            f"В срезе: {noreg_n} строк на {_rub(noreg_amt)} ₽ без региона (клиента нет в CRM или регион не из "
+            "справочника) — в итог среза входят, в разбивке по регионам — «не определён»."
+        )
+    if dmy_n:
+        notes.append(f"В срезе: {dmy_n} строк на {_rub(dmy_amt)} ₽ с датой не в ISO — приведены, в расчёте учтены.")
     return notes
 
 

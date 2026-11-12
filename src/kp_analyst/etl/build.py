@@ -60,7 +60,8 @@ SCHEMA = f"""
 CREATE TABLE sales (
     order_id TEXT, line_no INTEGER, order_date TEXT, month TEXT, client_id INTEGER, product_id INTEGER,
     qty REAL, unit TEXT, price REAL, amount REAL, discount_pct REAL, warehouse TEXT, status INTEGER,
-    status_class TEXT, in_revenue INTEGER, manager_code TEXT, region TEXT, source TEXT, scale_note TEXT
+    status_class TEXT, in_revenue INTEGER, manager_code TEXT, region TEXT, source TEXT, scale_note TEXT,
+    dup_dropped INTEGER, dup_amount REAL, dup_conflict INTEGER, date_dmy INTEGER
 );
 CREATE TABLE clients (
     client_id INTEGER PRIMARY KEY, client_name TEXT, channel_raw TEXT, region_raw TEXT, region TEXT,
@@ -265,10 +266,22 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                     )
                 key = (str(r["order_id"]), int(r["line_no"]))
                 payload = _sales_payload(r, iso)
-                record = {**{c: r[c] for c in SALES_COLS}, "order_date": iso, "month": month, "source": name}
+                record = {
+                    **{c: r[c] for c in SALES_COLS},
+                    "order_date": iso,
+                    "month": month,
+                    "source": name,
+                    # пометки качества у оставленной строки — чтобы оговорки считались по срезу (D-39)
+                    "dup_dropped": 0,
+                    "dup_amount": 0.0,
+                    "dup_conflict": 0,
+                    "date_dmy": int(fmt == "dmy"),
+                }
                 if key in sales:
                     prev_payload, prev = sales[key]
                     if prev_payload == payload:
+                        prev["dup_dropped"] += 1
+                        prev["dup_amount"] += float(r["amount"] or 0.0)
                         findings.add(
                             "duplicate_exact",
                             field_name="order_id,line_no",
@@ -290,7 +303,9 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                         else "оставлена первая строка",
                     )
                     if prev["source"] == name:
+                        prev["dup_conflict"] += 1
                         continue
+                    record["dup_conflict"] = prev["dup_conflict"] + 1
                 sales[key] = (payload, record)
             lines_in += n_src
             meta_sources.append({"name": name, "file": path.name, "sha256": _sha256(path), "sales_lines": n_src})
@@ -389,6 +404,10 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                 region,
                 s["source"],
                 s.get("scale_note"),
+                s.get("dup_dropped", 0),
+                s.get("dup_amount", 0.0),
+                s.get("dup_conflict", 0),
+                s.get("date_dmy", 0),
             )
         )
 
@@ -398,7 +417,7 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
     db = sqlite3.connect(tmp)
     try:
         db.executescript(SCHEMA)
-        db.executemany(f"INSERT INTO sales VALUES ({','.join('?' * 19)})", sales_rows)
+        db.executemany(f"INSERT INTO sales VALUES ({','.join('?' * 23)})", sales_rows)
         db.executemany(
             "INSERT INTO clients VALUES (?,?,?,?,?,?,?,?,?,?)",
             [
