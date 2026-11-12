@@ -75,3 +75,19 @@ def test_scale_fix_matches_independent_references(tmp_path: Path) -> None:
     kazan_feb = query(filters={"region": "Казань"}, month_from="2026-02", month_to="2026-02", db=out)
     assert kazan_feb.total == pytest.approx(7_360_000, rel=0.002)  # ≈7,36 млн (человек, 12.11); было 177 млн
     assert any(c.startswith("Исправлен масштаб") for c in kazan_feb.passport.caveats)
+
+
+def test_gap_found_on_real_export(tmp_path: Path) -> None:
+    """I-03: пропуск Уфы 04–09.08.2025 (eval п.8, человек) найден, назван в паспорте; других пропусков нет.
+
+    Детектор не знает ни склада, ни дат — тест сверяет его находку с эталоном.
+    """
+    from kp_analyst.metrics import query
+
+    out = tmp_path / "clean.db"
+    report = build([DEFAULT_SOURCE], out, load_dictionaries())
+    assert [(span, days) for _wh, span, days in report.gaps] == [("2025-08-04..2025-08-09", 6)]
+    ufa = query(filters={"region": "Уфа"}, month_from="2025-08", month_to="2025-08", db=out)
+    assert any(c.startswith("Пропуск в данных") and "04.08–09.08.2025" in c for c in ufa.passport.caveats)
+    ufa_sep = query(filters={"region": "Уфа"}, month_from="2025-09", month_to="2025-09", db=out)
+    assert not any(c.startswith("Пропуск") for c in ufa_sep.passport.caveats)

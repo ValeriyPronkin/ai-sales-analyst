@@ -12,6 +12,8 @@
   значение не из словаря — `unknown_value`; в обоих случаях регион продажи пустой («не определён»).
 - масштаб цены (I-02, D-34): дни склада с ценой ×10^k к прайсу — устойчивые исправляются (`scale_fixed`),
   неустойчивые помечаются (`scale_suspect`); у строки — `scale_note`.
+- пропуски (I-03, D-35): рабочие дни склада без строк — `data_gap` на каждый задетый месяц; value — весь
+  пропуск `ГГГГ-ММ-ДД..ГГГГ-ММ-ДД`, note — число рабочих дней; строк и суммы нет (ничего не исправляется).
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from kp_analyst.config import REPO_ROOT
+from kp_analyst.detectors.gaps import find_gaps
 from kp_analyst.detectors.scale import detect_and_fix
 from kp_analyst.etl.normalize import Dictionaries, load_dictionaries, parse_date
 
@@ -189,6 +192,17 @@ class BuildReport:
     lines_out: int
     findings: dict[str, int]
     revenue_total: float
+    gaps: list[tuple[str, str, int]] = field(default_factory=list)  # склад, «от..до», рабочих дней
+
+
+def _months(date_from: str, date_to: str) -> list[str]:
+    """'2025-07-28', '2025-08-02' → ['2025-07', '2025-08']."""
+    y, m = int(date_from[:4]), int(date_from[5:7])
+    out = []
+    while f"{y:04d}-{m:02d}" <= date_to[:7]:
+        out.append(f"{y:04d}-{m:02d}")
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
 
 
 def _sales_payload(row: sqlite3.Row, date_iso: str | None) -> tuple[Any, ...]:
@@ -301,6 +315,20 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
             warehouse=ev.warehouse,
             note=ev.date,
         )
+
+    # Пропуски в данных (I-03): только находка, строки не меняются
+    gaps = find_gaps(rec for _p, rec in sales.values())
+    for gap in gaps:
+        for month in _months(gap.date_from, gap.date_to):
+            findings.add_many(
+                "data_gap",
+                0,
+                0.0,
+                value=f"{gap.date_from}..{gap.date_to}",
+                period=month,
+                warehouse=gap.warehouse,
+                note=str(gap.days),
+            )
 
     sales_rows = []
     revenue_total = 0.0
@@ -456,7 +484,15 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
     per_class: dict[str, int] = defaultdict(int)
     for row in findings.rows():
         per_class[row[0]] += row[6]
-    return BuildReport(out, meta_sources, lines_in, len(sales_rows), dict(per_class), round(revenue_total, 2))
+    return BuildReport(
+        out,
+        meta_sources,
+        lines_in,
+        len(sales_rows),
+        dict(per_class),
+        round(revenue_total, 2),
+        [(g.warehouse, f"{g.date_from}..{g.date_to}", g.days) for g in gaps],
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -479,7 +515,10 @@ def main(argv: list[str] | None = None) -> int:
     total = f"{report.revenue_total:,.2f}".replace(",", " ")
     print(f"  выручка (D-20), всего: {total} ₽")
     for cls, n in sorted(report.findings.items()):
-        print(f"  находка {cls}: {n} строк")
+        if cls != "data_gap":
+            print(f"  находка {cls}: {n} строк")
+    for wh, span, days in report.gaps:
+        print(f"  находка data_gap: склад {wh}, {span}, рабочих дней без строк — {days}")
     return 0
 
 

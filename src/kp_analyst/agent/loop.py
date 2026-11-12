@@ -27,6 +27,7 @@ from kp_analyst.agent.question import (
     month_from_context,
 )
 from kp_analyst.config import Provider, load_config
+from kp_analyst.detectors.gaps import PREFIX as GAP_PREFIX
 from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, MockProvider, RawDataError, Usage
 from kp_analyst.metrics.query import DIMENSIONS, QueryError, QueryResult, query
@@ -108,8 +109,26 @@ RETRY_SCALE = (
     "В оговорках расчёта есть поправка масштаба цены: «{note}». Скажи об этом в ответе одной фразой — "
     "человек должен знать, что число исправлено (или может быть завышено)."
 )
-# Оговорки, которые нельзя опустить: число исправлено детектором или может быть завышено (I-02, D-34)
-MUST_MENTION = ("Исправлен масштаб", "Подозрение на масштаб")
+RETRY_GAP = (
+    "В оговорках расчёта есть пропуск в данных: «{note}». Скажи об этом в ответе одной фразой и назови даты "
+    "пропуска — человек должен знать, что итог занижен."
+)
+# Оговорки, которые нельзя опустить: число исправлено детектором, может быть завышено (I-02, D-34)
+# или занижено пропуском в данных (I-03, D-35)
+MUST_MENTION = ("Исправлен масштаб", "Подозрение на масштаб", GAP_PREFIX)
+GAP_WORDS = re.compile(r"пропуск|не\s+выгру[зж]|нет\s+данных|нет\s+продаж|данных\s+нет", re.IGNORECASE)
+GAP_DATES = re.compile(r"(\d{2})\.(\d{2})–(\d{2})\.(\d{2})\.\d{4}")
+
+
+def gap_mentioned(text: str, note: str) -> bool:
+    """В ответе сказано о пропуске и названы его первый и последний день (в любом виде: «04.08», «4 августа»)."""
+    m = GAP_DATES.search(note)
+    if not GAP_WORDS.search(text) or not m:
+        return False
+    days = re.findall(r"(?<!\d)0?(\d{1,2})(?!\d)", text)
+    return str(int(m.group(1))) in days and str(int(m.group(3))) in days
+
+
 # «на итог не влияет», «не сказывается», «не затрагивает» — недоказуемо по нашим данным
 UNPROVEN_CLAIM = re.compile(r"не\s+(?:влия|сказыва|затрагива|отража)\w*", re.IGNORECASE)
 
@@ -335,13 +354,15 @@ def answer_issues(
         others = ", ".join(assumption.others) or "другие годы"
         prompts.append(RETRY_YEAR.format(chosen=assumption.chosen, others=others))
         issues.append(f"не назван год или второй вариант: {', '.join(missing_years(text, assumption))}")
-    scale = next(
-        (c for p in payloads for c in p.get("caveats", []) if c.startswith(MUST_MENTION)),
-        None,
-    )
+    caveats = [c for p in payloads for c in p.get("caveats", [])]
+    scale = next((c for c in caveats if c.startswith(MUST_MENTION[:2])), None)
     if scale and "масштаб" not in text.lower():
         prompts.append(RETRY_SCALE.format(note=scale))
         issues.append("не сказано о поправке масштаба цены")
+    gap = next((c for c in caveats if c.startswith(GAP_PREFIX) and not gap_mentioned(text, c)), None)
+    if gap:
+        prompts.append(RETRY_GAP.format(note=gap))
+        issues.append("не сказано о пропуске в данных с датами")
     claim = UNPROVEN_CLAIM.search(text)
     if claim:
         prompts.append(RETRY_CLAIM.format(claim=claim.group(0)))

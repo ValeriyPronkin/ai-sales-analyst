@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from kp_analyst.detectors.gaps import PREFIX as GAP_PREFIX
 from kp_analyst.detectors.scale import FIXED_PREFIX
 from kp_analyst.etl.build import DEFAULT_OUT, UNKNOWN_REGION
 from kp_analyst.etl.normalize import load_dictionaries
@@ -43,7 +44,9 @@ DQ_CLASS_TEXT = {
     "unknown_status": "неизвестные статусы (не включены в выручку)",
     "scale_fixed": "исправлен масштаб цены",
     "scale_suspect": "подозрение на масштаб цены (не исправлено)",
+    "data_gap": "пропуски в данных (дни склада без строк)",
 }
+GAP_NEIGHBOURHOOD_DAYS = 35  # склад «продаёт в срез», если срез брал с него в эти дни до и после пропуска
 
 
 # Находки, из-за которых у продаж не известен регион (в срезе по региону их нельзя ни учесть, ни исключить).
@@ -161,6 +164,8 @@ def query(
             where.append("s.month <= ?")
             params.append(month_to)
         missing: list[str] = []
+        flt_where: list[str] = []  # фильтры среза без периода — для пропусков в данных (I-03)
+        flt_params: list[Any] = []
         for dim, values in flt.items():
             expr = DIMENSIONS[dim]
             known = {
@@ -173,6 +178,8 @@ def query(
             missing += [f"{dim}={v}" for v in values if v not in known]
             where.append(f"{expr} IN ({','.join('?' * len(values))})")
             params.extend(values)
+            flt_where.append(where[-1])
+            flt_params.extend(values)
         where_sql = " AND ".join(where)
 
         group_cols = ", ".join(f"{DIMENSIONS[d]} AS {d}" for d in by)
@@ -199,7 +206,8 @@ def query(
 
         cov_min, cov_max = conn.execute("SELECT MIN(month), MAX(month) FROM sales").fetchone()
         meta = dict(conn.execute("SELECT key, value FROM build_meta").fetchall())
-        caveats = _caveats(conn, where_sql, params, month_from, month_to, cov_min, cov_max, total, flt)
+        caveats = _gap_notes(conn, flt_where, flt_params, month_from, month_to)
+        caveats += _caveats(conn, where_sql, params, month_from, month_to, cov_min, cov_max, total, flt)
         returns = _returns(conn, flt, month_from, month_to)
     finally:
         conn.close()
@@ -269,7 +277,7 @@ def _caveats(
                 f"{share:.1%} суммы — строки с пустым статусом; считаем их отгрузками (D-20, уточняется у ИТ)."
             )
     notes.extend(_scale_notes(conn, where_sql, params))
-    dq_where, dq_params = ["class NOT IN ('scale_fixed', 'scale_suspect')"], []
+    dq_where, dq_params = ["class NOT IN ('scale_fixed', 'scale_suspect', 'data_gap')"], []
     if month_from:
         dq_where.append("(period IS NULL OR period >= ?)")
         dq_params.append(month_from)
@@ -379,3 +387,55 @@ def _scale_notes(conn: sqlite3.Connection, where_sql: str, params: list[Any]) ->
                 f"{rub} ₽, итог может быть завышен."
             )
     return notes
+
+
+def _gap_notes(
+    conn: sqlite3.Connection, flt_where: list[str], flt_params: list[Any], month_from: str | None, month_to: str | None
+) -> list[str]:
+    """Пропуски в данных в периоде среза (I-03, D-35): только по складам, с которых срез продаёт."""
+    where, params = ["class = 'data_gap'"], []
+    if month_from:
+        where.append("period >= ?")
+        params.append(month_from)
+    if month_to:
+        where.append("period <= ?")
+        params.append(month_to)
+    gaps = conn.execute(
+        f"SELECT DISTINCT warehouse, value, note FROM dq_findings WHERE {' AND '.join(where)} "
+        "ORDER BY value, warehouse",
+        params,
+    ).fetchall()
+    notes = []
+    for wh, span, days in gaps:
+        date_from, _, date_to = str(span).partition("..")
+        if flt_where:
+            near = conn.execute(
+                f"SELECT 1 FROM sales s WHERE {' AND '.join(flt_where)} AND s.warehouse = ? "
+                "AND s.order_date BETWEEN date(?, ?) AND date(?, ?) LIMIT 1",
+                [
+                    *flt_params,
+                    wh,
+                    date_from,
+                    f"-{GAP_NEIGHBOURHOOD_DAYS} days",
+                    date_to,
+                    f"+{GAP_NEIGHBOURHOOD_DAYS} days",
+                ],
+            ).fetchone()
+            if not near:
+                continue
+        notes.append(
+            f"{GAP_PREFIX}: склад {wh} не выгрузил ни одной продажи {_from_to(date_from, date_to)} "
+            f"({days} рабочих дн. подряд). Продажи этих дней в итог не вошли — итог занижен, на сколько, "
+            "по данным не узнать."
+        )
+    return notes
+
+
+def _from_to(date_from: str, date_to: str) -> str:
+    """'2025-08-04', '2025-08-09' → «04.08–09.08.2025»; через год — обе даты полностью."""
+    import datetime as _dt
+
+    a, b = _dt.date.fromisoformat(date_from), _dt.date.fromisoformat(date_to)
+    if a.year != b.year:
+        return f"{a:%d.%m.%Y}–{b:%d.%m.%Y}"
+    return f"{a:%d.%m}–{b:%d.%m.%Y}"
