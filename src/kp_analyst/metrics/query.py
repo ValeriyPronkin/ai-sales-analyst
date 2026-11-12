@@ -133,6 +133,49 @@ def _check_month(value: str | None, name: str) -> None:
         raise QueryError(f"{name}: месяц в формате ГГГГ-ММ, а не {value!r}")
 
 
+@dataclass
+class Slice:
+    """Условия среза над `sales s`: выручка, период, фильтры. Одни и те же у всех инструментов."""
+
+    where_sql: str
+    params: list[Any]
+    missing: list[str]  # значения фильтров, которых нет в данных
+    flt_where: list[str]  # фильтры без периода
+    flt_params: list[Any]
+
+
+def slice_where(
+    conn: sqlite3.Connection, flt: dict[str, list[str]], month_from: str | None, month_to: str | None
+) -> Slice:
+    where = ["s.in_revenue = 1"]
+    params: list[Any] = []
+    if month_from:
+        where.append("s.month >= ?")
+        params.append(month_from)
+    if month_to:
+        where.append("s.month <= ?")
+        params.append(month_to)
+    missing: list[str] = []
+    flt_where: list[str] = []  # фильтры среза без периода — для пропусков в данных (I-03)
+    flt_params: list[Any] = []
+    for dim, values in flt.items():
+        expr = DIMENSIONS[dim]
+        known = {
+            r[0]
+            for r in conn.execute(
+                f"SELECT DISTINCT {expr} FROM sales s WHERE {expr} IN ({','.join('?' * len(values))})",
+                values,
+            )
+        }
+        missing += [f"{dim}={v}" for v in values if v not in known]
+        where.append(f"{expr} IN ({','.join('?' * len(values))})")
+        params.extend(values)
+        flt_where.append(where[-1])
+        flt_params.extend(values)
+    where_sql = " AND ".join(where)
+    return Slice(where_sql, params, missing, flt_where, flt_params)
+
+
 def query(
     metric: str = "revenue",
     *,
@@ -156,32 +199,9 @@ def query(
 
     conn = _connect(db or clean_db_path())
     try:
-        where = ["s.in_revenue = 1"]
-        params: list[Any] = []
-        if month_from:
-            where.append("s.month >= ?")
-            params.append(month_from)
-        if month_to:
-            where.append("s.month <= ?")
-            params.append(month_to)
-        missing: list[str] = []
-        flt_where: list[str] = []  # фильтры среза без периода — для пропусков в данных (I-03)
-        flt_params: list[Any] = []
-        for dim, values in flt.items():
-            expr = DIMENSIONS[dim]
-            known = {
-                r[0]
-                for r in conn.execute(
-                    f"SELECT DISTINCT {expr} FROM sales s WHERE {expr} IN ({','.join('?' * len(values))})",
-                    values,
-                )
-            }
-            missing += [f"{dim}={v}" for v in values if v not in known]
-            where.append(f"{expr} IN ({','.join('?' * len(values))})")
-            params.extend(values)
-            flt_where.append(where[-1])
-            flt_params.extend(values)
-        where_sql = " AND ".join(where)
+        sl = slice_where(conn, flt, month_from, month_to)
+        where_sql, params, missing = sl.where_sql, sl.params, sl.missing
+        flt_where, flt_params = sl.flt_where, sl.flt_params
 
         group_cols = ", ".join(f"{DIMENSIONS[d]} AS {d}" for d in by)
         select = f"{group_cols}, " if by else ""

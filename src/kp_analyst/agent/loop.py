@@ -30,11 +30,13 @@ from kp_analyst.config import Provider, load_config
 from kp_analyst.detectors.gaps import PREFIX as GAP_PREFIX
 from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, MockProvider, RawDataError, Usage
+from kp_analyst.metrics.compare import CompareResult, compare
 from kp_analyst.metrics.query import DIMENSIONS, QueryError, QueryResult, query
 
 MAX_STEPS = 6
 DEADLINE_S = 120.0  # D-23: жёсткий потолок на вопрос
 TOOL_NAME = "query_revenue"
+COMPARE_TOOL = "compare_revenue"
 
 _DIM_LIST = list(DIMENSIONS)
 _FILTER_VALUE = {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
@@ -69,14 +71,52 @@ TOOLS: list[dict[str, Any]] = [
                 "additionalProperties": False,
             },
         },
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": COMPARE_TOOL,
+            "description": (
+                "Сравнение выручки двух периодов (A — раньше, B — позже) в одном срезе: изменение итога, разбивка "
+                "изменения по группам (change, change_pct; share_pct — доля группы во всём падении или во всём росте), "
+                "сумма падения (decline) и роста (growth), ушедшие "
+                "(были в A, нет в B) и новые группы, оговорки обоих периодов. Для вопросов «почему выросло/упало», "
+                "«кто ушёл», «за счёт кого»."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "by": {
+                        "type": "string",
+                        "enum": [d for d in _DIM_LIST if d != "month"],
+                        "description": "По чему разложить изменение.",
+                    },
+                    "a_from": {"type": "string", "description": "Период A: первый месяц, ГГГГ-ММ."},
+                    "a_to": {"type": "string", "description": "Период A: последний месяц, ГГГГ-ММ."},
+                    "b_from": {"type": "string", "description": "Период B: первый месяц, ГГГГ-ММ."},
+                    "b_to": {"type": "string", "description": "Период B: последний месяц, ГГГГ-ММ."},
+                    "filters": {
+                        "type": "object",
+                        "description": "Срез: измерение → значение или список значений.",
+                        "properties": {d: _FILTER_VALUE for d in _DIM_LIST if d != "month"},
+                        "additionalProperties": False,
+                    },
+                    "limit": {"type": "integer", "description": "Сколько групп показать (до 50), хвост — «прочие»."},
+                },
+                "required": ["by", "a_from", "a_to", "b_from", "b_to"],
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
+TOOL_NAMES = {TOOL_NAME, COMPARE_TOOL}
 
 SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьютора. Отвечаешь руководителям филиалов по-русски, коротко и по делу.
 
 Правила:
-1. Любое число в ответе бери только из результата инструмента query_revenue. Сам не складывай, не дели и не \
-считай проценты: доли групп уже есть в поле share_pct; если нужно другое число — вызови инструмент ещё раз.
+1. Любое число в ответе бери только из результатов инструментов. Сам не складывай, не дели и не считай \
+проценты: доли групп — share_pct; выручка в день и её изменение — per_day, per_day_change_pct; изменения между \
+периодами и доли групп в падении/росте — compare_revenue. Если нужно другое число — вызови инструмент ещё раз.
 2. outcome=no_entity — такого значения нет в данных: скажи об этом и назови, что есть. outcome=no_rows — за \
 период данных нет: скажи об этом и укажи период, за который данные есть (data_coverage).
 3. Если в caveats есть оговорки, которые меняют вывод, — перескажи их одной фразой с суммой, как есть. \
@@ -90,6 +130,9 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 что считать, — переспроси, не гадай.
 9. Если дан контекст прошлого вопроса, а новый вопрос — уточнение («а по Казани?», «а в марте?»), меняй только \
 то, что названо в уточнении; остальное (город, период, показатель) бери из контекста.
+10. «Почему упало/выросло», «кто ушёл», «за счёт кого» — сначала compare_revenue по клиентам или менеджерам, \
+затем, если нужно, ещё раз по другому измерению. Сначала проверь оговорки: если изменение объясняется сбоем \
+данных (пропуск, масштаб), скажи об этом первым.
 
 Регионы в данных: {regions}. Данные покрывают месяцы {coverage}."""
 
@@ -211,7 +254,8 @@ def human_passport(result: QueryResult) -> dict[str, Any]:
 
 # --- контекст разговора (D-32): только метрика, фильтры, период, группировка ------------------------
 
-CONTEXT_KEYS = {"metric", "filters", "month_from", "month_to", "by"}
+CONTEXT_KEYS = {"metric", "filters", "month_from", "month_to", "by", "compare"}
+COMPARE_KEYS = ("a_from", "a_to", "b_from", "b_to")
 _MAX_CONTEXT_VALUES = 10
 _MAX_CONTEXT_VALUE_LEN = 80
 
@@ -246,17 +290,38 @@ def clean_context(ctx: dict[str, Any] | None) -> dict[str, Any] | None:
         raise ContextError("группировка контекста не принята")
     if not (_month_ok(ctx.get("month_from")) and _month_ok(ctx.get("month_to"))):
         raise ContextError("период контекста — ГГГГ-ММ")
-    return {
+    out: dict[str, Any] = {
         "metric": "revenue",
         "filters": filters,
         "month_from": ctx.get("month_from"),
         "month_to": ctx.get("month_to"),
         "by": by,
     }
+    cmp = ctx.get("compare")
+    if cmp is not None:
+        if not isinstance(cmp, dict) or set(cmp) != set(COMPARE_KEYS) or not all(_month_ok(cmp[k]) for k in cmp):
+            raise ContextError("сравнение в контексте: a_from, a_to, b_from, b_to — ГГГГ-ММ")
+        out["compare"] = {k: cmp[k] for k in COMPARE_KEYS}
+    return out
 
 
 def understood_from(passport: dict[str, Any]) -> dict[str, Any]:
     p = passport.get("period") or {}
+    periods = passport.get("periods")
+    if periods:  # паспорт сравнения (compare_revenue)
+        return {
+            "metric": "revenue",
+            "filters": passport.get("filters") or {},
+            "month_from": p.get("month_from"),
+            "month_to": p.get("month_to"),
+            "by": passport.get("by") or [],
+            "compare": {
+                "a_from": periods["a"]["month_from"],
+                "a_to": periods["a"]["month_to"],
+                "b_from": periods["b"]["month_from"],
+                "b_to": periods["b"]["month_to"],
+            },
+        }
     return {
         "metric": passport.get("metric", "revenue"),
         "filters": passport.get("filters") or {},
@@ -280,12 +345,25 @@ _BY_TEXT = {
 _FILTER_TEXT = {"warehouse": "склад", "client": "клиент", "manager": "менеджер", "month": "месяц"}
 
 
+def _range_text(mf: str, mt: str) -> str:
+    if mf == mt:
+        return _month_text(mf)
+    if mf[:4] == mt[:4]:
+        return f"{MONTH_NAMES[int(mf[5:7])]} — {_month_text(mt)}"
+    return f"{_month_text(mf)} — {_month_text(mt)}"
+
+
 def understood_text(u: dict[str, Any]) -> str:
     """«Понял как: Казань, февраль 2026, выручка» — из того, что реально посчитано."""
     f = u.get("filters") or {}
     parts = [", ".join(f["region"]) if f.get("region") else "все регионы"]
     parts += [f"{_FILTER_TEXT.get(d, d)} {', '.join(v)}" for d, v in f.items() if d not in ("region", "month")]
     mf, mt = u.get("month_from"), u.get("month_to")
+    cmp = u.get("compare")
+    if cmp:
+        a, b = _range_text(cmp["a_from"], cmp["a_to"]), _range_text(cmp["b_from"], cmp["b_to"])
+        by = f" по {', '.join(_BY_TEXT.get(x, x) for x in u['by'])}" if u.get("by") else ""
+        return "Понял как: " + ", ".join([*parts, f"изменение выручки: {a} → {b}{by}"])
     if f.get("month"):
         parts.append(" и ".join(_month_text(m) for m in f["month"]))
     elif mf and mt:
@@ -317,6 +395,9 @@ def _primary(passports: list[dict[str, Any]], assumption: MonthAssumption | None
         for p in passports:
             if (p.get("period") or {}).get("month_from") == assumption.chosen:
                 return p
+    compared = [p for p in passports if p.get("periods") and p.get("outcome") == "ok"]
+    if compared:
+        return compared[-1]  # сравнение — главный расчёт ответа; итоги периодов — его части
     return next((p for p in passports if p.get("outcome") == "ok"), passports[0] if passports else None)
 
 
@@ -358,6 +439,52 @@ def months_to_period(filters: dict[str, Any], args: dict[str, Any]) -> None:
         del filters["month"]
     else:
         filters["month"] = months
+
+
+def run_compare(arguments: str | dict[str, Any] | None) -> CompareResult:
+    args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    if not isinstance(args, dict):
+        raise QueryError("аргументы инструмента — объект")
+    unknown = set(args) - {"by", "a_from", "a_to", "b_from", "b_to", "filters", "limit"}
+    if unknown:
+        raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
+    return compare(
+        by=str(args.get("by") or ""),
+        a_from=str(args.get("a_from") or ""),
+        a_to=str(args.get("a_to") or ""),
+        b_from=str(args.get("b_from") or ""),
+        b_to=str(args.get("b_to") or ""),
+        filters=args.get("filters") or None,
+        limit=int(args.get("limit") or 10),
+    )
+
+
+def compare_payload(r: CompareResult) -> dict[str, Any]:
+    """Что уходит в LLM из сравнения: итоги периодов, изменение, разбивка, оговорки обоих периодов."""
+    caveats = list(dict.fromkeys([*r.a.passport.caveats, *r.b.passport.caveats]))
+    return {
+        "tool": COMPARE_TOOL,
+        "outcome": r.outcome,
+        "by": r.by,
+        "period_a": r.a.passport.period,
+        "period_b": r.b.passport.period,
+        "total_a": r.a.total,
+        "total_b": r.b.total,
+        "change": r.change,
+        "change_pct": r.change_pct,
+        "decline": r.decline,
+        "growth": r.growth,
+        "rows": r.rows,
+        "lost": r.lost,
+        "new": r.new,
+        "formula": r.passport["formula"],
+        "filters": r.passport["filters"],
+        "data_coverage": r.passport["data_coverage"],
+        "caveats": caveats,
+        "estimates": [*r.a.passport.estimates, *r.b.passport.estimates],
+        "returns_a": {k: r.a.passport.returns.get(k) for k in ("amount", "count")},
+        "returns_b": {k: r.b.passport.returns.get(k) for k in ("amount", "count")},
+    }
 
 
 def run_tool(arguments: str | dict[str, Any] | None) -> QueryResult:
@@ -522,15 +649,21 @@ class Agent:
         self, call: dict[str, Any], payloads: list[dict[str, Any]], passports: list[dict[str, Any]]
     ) -> dict[str, Any]:
         fn = call.get("function") or {}
-        if fn.get("name") != TOOL_NAME:
-            return {"error": f"нет инструмента {fn.get('name')!r}; есть только {TOOL_NAME}"}
+        name = fn.get("name")
+        if name not in TOOL_NAMES:
+            return {"error": f"нет инструмента {name!r}; есть {', '.join(sorted(TOOL_NAMES))}"}
         try:
-            result = run_tool(fn.get("arguments"))
+            if name == COMPARE_TOOL:
+                cmp = run_compare(fn.get("arguments"))
+                payload = compare_payload(cmp)
+                passports.extend([human_passport(cmp.a), human_passport(cmp.b), cmp.passport])
+            else:
+                result = run_tool(fn.get("arguments"))
+                payload = tool_payload(result)
+                passports.append(human_passport(result))
         except (QueryError, ValueError, TypeError) as exc:
             return {"error": str(exc)}
-        payload = tool_payload(result)
         payloads.append(payload)
-        passports.append(human_passport(result))
         return payload
 
 
