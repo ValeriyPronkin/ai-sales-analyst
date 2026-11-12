@@ -104,6 +104,12 @@ RETRY_CLAIM = (
     "Ты пишешь «{claim}» — по данным это не проверить. Перескажи оговорку как есть: сколько и на какую сумму, "
     "без вывода о влиянии."
 )
+RETRY_SCALE = (
+    "В оговорках расчёта есть поправка масштаба цены: «{note}». Скажи об этом в ответе одной фразой — "
+    "человек должен знать, что число исправлено (или может быть завышено)."
+)
+# Оговорки, которые нельзя опустить: число исправлено детектором или может быть завышено (I-02, D-34)
+MUST_MENTION = ("Исправлен масштаб", "Подозрение на масштаб")
 # «на итог не влияет», «не сказывается», «не затрагивает» — недоказуемо по нашим данным
 UNPROVEN_CLAIM = re.compile(r"не\s+(?:влия|сказыва|затрагива|отража)\w*", re.IGNORECASE)
 
@@ -329,6 +335,13 @@ def answer_issues(
         others = ", ".join(assumption.others) or "другие годы"
         prompts.append(RETRY_YEAR.format(chosen=assumption.chosen, others=others))
         issues.append(f"не назван год или второй вариант: {', '.join(missing_years(text, assumption))}")
+    scale = next(
+        (c for p in payloads for c in p.get("caveats", []) if c.startswith(MUST_MENTION)),
+        None,
+    )
+    if scale and "масштаб" not in text.lower():
+        prompts.append(RETRY_SCALE.format(note=scale))
+        issues.append("не сказано о поправке масштаба цены")
     claim = UNPROVEN_CLAIM.search(text)
     if claim:
         prompts.append(RETRY_CLAIM.format(claim=claim.group(0)))

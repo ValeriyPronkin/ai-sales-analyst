@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from kp_analyst.detectors.scale import FIXED_PREFIX
 from kp_analyst.etl.build import DEFAULT_OUT, UNKNOWN_REGION
 from kp_analyst.etl.normalize import load_dictionaries
 
@@ -40,6 +41,8 @@ DQ_CLASS_TEXT = {
     "client_not_in_crm": "продажи клиентов, которых нет в CRM (регион «не определён»)",
     "unknown_value": "значения не из справочника (регион «не определён»)",
     "unknown_status": "неизвестные статусы (не включены в выручку)",
+    "scale_fixed": "исправлен масштаб цены",
+    "scale_suspect": "подозрение на масштаб цены (не исправлено)",
 }
 
 
@@ -265,7 +268,8 @@ def _caveats(
             notes.append(
                 f"{share:.1%} суммы — строки с пустым статусом; считаем их отгрузками (D-20, уточняется у ИТ)."
             )
-    dq_where, dq_params = ["1 = 1"], []
+    notes.extend(_scale_notes(conn, where_sql, params))
+    dq_where, dq_params = ["class NOT IN ('scale_fixed', 'scale_suspect')"], []
     if month_from:
         dq_where.append("(period IS NULL OR period >= ?)")
         dq_params.append(month_from)
@@ -331,3 +335,47 @@ def _returns(
         "unmatched_count": int(un_count),
         "unmatched_amount": round(float(un_amount), 2),
     }
+
+
+def _date_span(dates: list[str]) -> str:
+    """['2026-02-09', …, '2026-02-14'] → «09.02–14.02.2026»; разрывы — через запятую."""
+    import datetime as _dt
+
+    days = sorted({_dt.date.fromisoformat(d) for d in dates})
+    spans: list[tuple[_dt.date, _dt.date]] = []
+    for d in days:
+        if spans and (d - spans[-1][1]).days == 1:
+            spans[-1] = (spans[-1][0], d)
+        else:
+            spans.append((d, d))
+    out = []
+    for a, b in spans:
+        out.append(a.strftime("%d.%m.%Y") if a == b else f"{a.strftime('%d.%m')}–{b.strftime('%d.%m.%Y')}")
+    return ", ".join(out)
+
+
+def _scale_notes(conn: sqlite3.Connection, where_sql: str, params: list[Any]) -> list[str]:
+    """Поправки масштаба цены в самом срезе (I-02, D-34): человек видит, что число исправлено."""
+    notes = []
+    rows = conn.execute(
+        f"SELECT s.scale_note, s.warehouse, COUNT(*), GROUP_CONCAT(DISTINCT s.order_date), SUM(s.amount) "
+        f"FROM sales s WHERE {where_sql} AND s.scale_note IS NOT NULL GROUP BY s.scale_note, s.warehouse",
+        params,
+    ).fetchall()
+    for note, wh, n, dates, amount in rows:
+        span = _date_span(str(dates).split(","))
+        rub = f"{float(amount or 0):,.0f}".replace(",", " ")
+        kind, _, label = str(note).rpartition(" ")
+        if kind == FIXED_PREFIX:
+            notes.append(
+                f"Исправлен масштаб: {n} строк, склад {wh}, {span}, {label} — в выгрузке цены были "
+                f"в {label.removeprefix('×1/')} раз выше обычных для этих товаров. После исправления эти строки "
+                f"дают {rub} ₽."
+            )
+        else:
+            notes.append(
+                f"Подозрение на масштаб цены: {n} строк, склад {wh}, {span} — часть цен около "
+                f"{label.replace('×1/', '×')} к обычным, но неустойчиво, поэтому не исправлены. Эти строки дают "
+                f"{rub} ₽, итог может быть завышен."
+            )
+    return notes

@@ -10,6 +10,8 @@
 - выручка по D-20: классы статусов из конфига, неизвестный статус — находка и не выручка;
 - регион продажи = регион клиента в CRM после словаря (D-9); клиента нет в CRM — `client_not_in_crm`,
   значение не из словаря — `unknown_value`; в обоих случаях регион продажи пустой («не определён»).
+- масштаб цены (I-02, D-34): дни склада с ценой ×10^k к прайсу — устойчивые исправляются (`scale_fixed`),
+  неустойчивые помечаются (`scale_suspect`); у строки — `scale_note`.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from kp_analyst.config import REPO_ROOT
+from kp_analyst.detectors.scale import detect_and_fix
 from kp_analyst.etl.normalize import Dictionaries, load_dictionaries, parse_date
 
 DEFAULT_SOURCE = REPO_ROOT / "task" / "data" / "sales.db"
@@ -54,7 +57,7 @@ SCHEMA = f"""
 CREATE TABLE sales (
     order_id TEXT, line_no INTEGER, order_date TEXT, month TEXT, client_id INTEGER, product_id INTEGER,
     qty REAL, unit TEXT, price REAL, amount REAL, discount_pct REAL, warehouse TEXT, status INTEGER,
-    status_class TEXT, in_revenue INTEGER, manager_code TEXT, region TEXT, source TEXT
+    status_class TEXT, in_revenue INTEGER, manager_code TEXT, region TEXT, source TEXT, scale_note TEXT
 );
 CREATE TABLE clients (
     client_id INTEGER PRIMARY KEY, client_name TEXT, channel_raw TEXT, region_raw TEXT, region TEXT,
@@ -145,6 +148,31 @@ class Findings:
         bucket = self.data[key]
         bucket[0] += 1
         bucket[1] += float(amount or 0.0)
+
+    def add_many(self, cls: str, lines: int, amount: float, **kw: Any) -> None:
+        self.add(cls, amount=amount, **kw)
+        self.data[self._key(cls, **kw)][0] += lines - 1
+
+    @staticmethod
+    def _key(
+        cls: str,
+        *,
+        field_name: str = "",
+        value: Any = "",
+        period: str | None = "",
+        warehouse: Any = "",
+        source: str = "",
+        note: str = "",
+    ) -> tuple[str, str, str, str, str, str, str]:
+        return (
+            cls,
+            field_name,
+            "" if value is None else str(value),
+            period or "",
+            "" if warehouse is None else str(warehouse),
+            source,
+            note,
+        )
 
     def rows(self) -> list[tuple[Any, ...]]:
         out = []
@@ -261,6 +289,19 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
     for m in managers.values():
         m["region_norm"] = dicts.region(m.get("region"))
 
+    # Масштаб цены (I-02): до выручки, чтобы итоги считались по исправленным суммам
+    for ev in detect_and_fix(rec for _p, rec in sales.values()):
+        findings.add_many(
+            "scale_fixed" if ev.fixed else "scale_suspect",
+            ev.lines,
+            ev.amount_before - ev.amount_after if ev.fixed else ev.amount_before,
+            field_name="price,amount" if ev.fixed else "price",
+            value=ev.label,
+            period=ev.date[:7],
+            warehouse=ev.warehouse,
+            note=ev.date,
+        )
+
     sales_rows = []
     revenue_total = 0.0
     for _payload, s in sales.values():
@@ -319,6 +360,7 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                 s["manager_code"],
                 region,
                 s["source"],
+                s.get("scale_note"),
             )
         )
 
@@ -328,7 +370,7 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
     db = sqlite3.connect(tmp)
     try:
         db.executescript(SCHEMA)
-        db.executemany(f"INSERT INTO sales VALUES ({','.join('?' * 18)})", sales_rows)
+        db.executemany(f"INSERT INTO sales VALUES ({','.join('?' * 19)})", sales_rows)
         db.executemany(
             "INSERT INTO clients VALUES (?,?,?,?,?,?,?,?,?,?)",
             [

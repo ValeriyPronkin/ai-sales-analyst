@@ -11,7 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from kp_analyst.etl.build import DEFAULT_SOURCE, build, open_source_ro
+from kp_analyst.detectors.scale import FIXED_PREFIX
+from kp_analyst.etl.build import DEFAULT_SOURCE, UNKNOWN_REGION, build, open_source_ro
 from kp_analyst.etl.normalize import load_dictionaries
 
 pytestmark = pytest.mark.skipif(not DEFAULT_SOURCE.exists(), reason="нет выгрузки task/data/sales.db")
@@ -44,8 +45,33 @@ def test_revenue_by_month_region_matches_independent_sql(tmp_path: Path) -> None
     src.close()
 
     conn = sqlite3.connect(out)
-    actual = {(m, r): v for m, r, v in conn.execute("SELECT month, region, revenue FROM v_revenue_month_region")}
+    # Строки, где детектор исправил масштаб (I-02), сравниваем в исходном масштабе: × множитель обратно.
+    # Так проверяется, что всё остальное совпадает с источником, а детектор не тронул ничего лишнего.
+    restored_sql = f"""
+        SELECT month, COALESCE(region, '{UNKNOWN_REGION}'),
+               SUM(CASE WHEN scale_note LIKE '{FIXED_PREFIX} ×1/%'
+                        THEN amount * CAST(substr(scale_note, instr(scale_note, '/') + 1) AS REAL)
+                        ELSE amount END)
+        FROM sales WHERE in_revenue = 1 GROUP BY 1, 2
+    """
+    actual = {(m, r): v for m, r, v in conn.execute(restored_sql)}
     conn.close()
     assert actual.keys() == expected.keys()
     for key, value in expected.items():
         assert actual[key] == pytest.approx(value, abs=0.01), key
+
+
+def test_scale_fix_matches_independent_references(tmp_path: Path) -> None:
+    """После поправки масштаба итоги совпадают с эталонами, посчитанными не нами (eval/open.md O-03) и человеком.
+
+    Тест не знает склада и дат сбоя — он сверяет только итоги.
+    """
+    from kp_analyst.metrics import query
+
+    out = tmp_path / "clean.db"
+    build([DEFAULT_SOURCE], out, load_dictionaries())
+    jan_oct = query(month_from="2026-01", month_to="2026-10", db=out).total
+    assert jan_oct == pytest.approx(318_610_842, abs=1)  # O-03: 318,6 млн; без поправки было бы ~575 млн
+    kazan_feb = query(filters={"region": "Казань"}, month_from="2026-02", month_to="2026-02", db=out)
+    assert kazan_feb.total == pytest.approx(7_360_000, rel=0.002)  # ≈7,36 млн (человек, 12.11); было 177 млн
+    assert any(c.startswith("Исправлен масштаб") for c in kazan_feb.passport.caveats)
