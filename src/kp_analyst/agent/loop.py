@@ -465,7 +465,12 @@ def demo_mock_reply(messages: list[dict[str, Any]]) -> ChatResponse:
         if "total" not in data:
             return ChatResponse(f"Инструмент вернул ошибку: {data.get('error')}", model="mock")
         total = f"{data['total']:,.2f}".replace(",", " ").replace(".", ",")
-        return ChatResponse(f"Выручка: {total} ₽ (mock: итог по всем данным).", usage=Usage(), model="mock")
+        text = f"Выручка: {total} ₽ (mock: итог по всем данным)."
+        # Обязательные оговорки пересказывает и mock — как это должна делать модель (D-34)
+        must = [c for c in data.get("caveats", []) if c.startswith(MUST_MENTION)]
+        if must:
+            text += "\n\nОговорки: " + " ".join(must)
+        return ChatResponse(text, usage=Usage(), model="mock")
     call = {"id": "mock-1", "type": "function", "function": {"name": TOOL_NAME, "arguments": "{}"}}
     return ChatResponse(None, tool_calls=[call], usage=Usage(), model="mock")
 

@@ -188,3 +188,18 @@ def test_agent_must_mention_scale_fix(tmp_path: Path, monkeypatch: pytest.Monkey
         tmp_path, db, scripted(tool_call(args), text(f"Выручка — {num} ₽; часть цен исправлена: был сбой масштаба."))
     )
     assert agent.ask(f"Выручка склада {wh}?").status == "ok"
+
+
+def test_demo_mock_retells_scale_fix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Демо-mock (смоук, демо без ключа) пересказывает поправку масштаба — иначе /ask на mock даёт unverified."""
+    from kp_analyst.agent.loop import build_agent
+
+    src = tmp_path / "src.db"
+    make_export(src, 7)
+    mutate(src, random.Random(7), 100)
+    db = tmp_path / "clean.db"
+    build([src], db, DICTS)
+    monkeypatch.setenv("KP_CLEAN_DB", str(db))
+    r = build_agent("mock").ask("Какая выручка?")
+    assert r.status == "ok", r.issues
+    assert "Исправлен масштаб" in r.answer
