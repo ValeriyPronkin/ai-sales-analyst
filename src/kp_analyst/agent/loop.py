@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 
+from kp_analyst.agent.entities import Index, resolve
 from kp_analyst.agent.numbers import Number, collect_sources, extract_numbers, mark_unverified, unverified_numbers
 from kp_analyst.agent.question import (
     CLARIFY_TEXT,
@@ -32,7 +33,16 @@ from kp_analyst.detectors.gaps import PREFIX as GAP_PREFIX
 from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, MockProvider, RawDataError, Usage
 from kp_analyst.metrics.compare import CompareResult, compare
-from kp_analyst.metrics.query import DIMENSIONS, FIRED_PREFIX, Cohort, QueryError, QueryResult, query
+from kp_analyst.metrics.query import (
+    DIMENSIONS,
+    FIRED_PREFIX,
+    NOT_FOUND_PREFIX,
+    Cohort,
+    QueryError,
+    QueryResult,
+    clean_db_path,
+    query,
+)
 
 MAX_STEPS = 6
 DEADLINE_S = 120.0  # D-23: жёсткий потолок на вопрос
@@ -134,7 +144,8 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 проценты: доли групп — share_pct; выручка в день и её изменение — per_day, per_day_change_pct; изменения между \
 периодами и доли групп в падении/росте — compare_revenue (share_pct упавшей группы подписывай «доля в общем \
 падении», выросшей — «доля в общем росте»). Если нужно другое число — вызови инструмент ещё раз.
-2. outcome=no_entity — такого значения нет в данных: скажи об этом и назови, что есть. outcome=no_rows — за \
+2. outcome=no_entity — такого значения нет в данных: скажи об этом и назови, что есть (known); итога нет — \
+не пиши «0 ₽» и не считай его. outcome=no_rows — за \
 период данных нет: скажи об этом и укажи период, за который данные есть (data_coverage).
 3. Если в caveats есть оговорки, которые меняют вывод, — перескажи их одной фразой с суммой, как есть. \
 Не пиши, что оговорка «не влияет» на итог: по данным это не проверить.
@@ -188,6 +199,11 @@ RETRY_GAP = (
 # Оговорки, которые нельзя опустить: число исправлено детектором, может быть завышено (I-02, D-34)
 # или занижено пропуском в данных (I-03, D-35)
 MUST_MENTION = ("Исправлен масштаб", "Подозрение на масштаб", GAP_PREFIX, FIRED_PREFIX)
+RETRY_NO_ENTITY = (
+    "Инструмент ответил no_entity: такого значения нет в данных, итога нет. Не пиши «0 ₽» — скажи, что такого нет, "
+    "и назови, что есть (known)."
+)
+ZERO_RUB = re.compile(r"(?<![\d,.])(?<!\d )(?<!\d\u00a0)0(?:[,.]0+)?\s*(?:₽|руб)|\bноль\b|\bнулев", re.IGNORECASE)
 RETRY_FIRED = (
     "В оговорках: «{note}». Скажи об этом в ответе прямо: клиенты числятся за уволенным менеджером, их не передали."
 )
@@ -256,6 +272,18 @@ def tool_payload(result: QueryResult) -> dict[str, Any]:
             r["share_pct"] = round(r["revenue"] / result.total * 100, 1)
         rows.append(r)
     p = result.passport
+    if result.outcome == "no_entity":
+        # Такого значения нет в данных: итога нет вовсе (не 0 ₽), есть список того, что есть (D-40)
+        return {
+            "outcome": "no_entity",
+            "metric": result.metric,
+            "filters": p.filters,
+            "period": p.period,
+            "data_coverage": p.data_coverage,
+            # только «не найдено»: оговорки про срез, которого нет, вводят в заблуждение («может относиться к Перми»)
+            "caveats": [c for c in p.caveats if c.startswith(NOT_FOUND_PREFIX)],
+            "known": p.known,
+        }
     return {
         "outcome": result.outcome,
         "metric": result.metric,
@@ -538,6 +566,14 @@ def run_compare(arguments: str | dict[str, Any] | None) -> CompareResult:
 def compare_payload(r: CompareResult) -> dict[str, Any]:
     """Что уходит в LLM из сравнения: итоги периодов, изменение, разбивка, оговорки обоих периодов."""
     caveats = list(dict.fromkeys([*r.a.passport.caveats, *r.b.passport.caveats]))
+    if r.outcome == "no_entity":
+        return {
+            "tool": COMPARE_TOOL,
+            "outcome": "no_entity",
+            "filters": r.passport["filters"],
+            "caveats": [c for c in caveats if c.startswith(NOT_FOUND_PREFIX)],
+            "known": r.a.passport.known,
+        }
     return {
         "tool": COMPARE_TOOL,
         "outcome": r.outcome,
@@ -632,6 +668,13 @@ def answer_issues(
     if gap:
         prompts.append(RETRY_GAP.format(note=gap))
         issues.append("не сказано о пропуске в данных с датами")
+    if (
+        any(p.get("outcome") == "no_entity" for p in payloads)
+        and not any(p.get("outcome") == "ok" for p in payloads)
+        and ZERO_RUB.search(text)
+    ):
+        prompts.append(RETRY_NO_ENTITY)
+        issues.append("нет в данных, а ответ называет 0 ₽")
     fired = next((c for c in caveats if c.startswith(FIRED_PREFIX)), None)
     if fired and not re.search(r"увол", text, re.IGNORECASE):
         prompts.append(RETRY_FIRED.format(note=fired))
@@ -667,6 +710,11 @@ class Agent:
         if ctx is None and looks_like_followup(question):
             # «А по Казани?» без прошлого вопроса — переспрашиваем, а не гадаем; модель не нужна
             return AskResult(qid, "clarify", CLARIFY_TEXT, model=served_model(self.llm.provider_cfg))
+        # Названия городов и клиентов: другое написание → точное + допущение; несколько похожих → переспрос (D-40)
+        res = resolve(question, entity_index())
+        if res.clarify:
+            return AskResult(qid, "clarify", res.clarify, model=served_model(self.llm.provider_cfg))
+        question = res.question
         cov_from, cov_to = data_coverage()
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": _system_prompt(cov_from, cov_to)},
@@ -735,6 +783,8 @@ class Agent:
             result.understood = understood_from(primary) if primary else None
             line = understood_text(result.understood) if result.understood else None
             result.answer = with_understood_line(result.answer, line)
+        if res.assumptions:
+            result.answer = "\n".join(res.assumptions) + "\n" + result.answer
         result.answer = self.llm.guard.pseudonymizer.reveal(result.answer)
         result.steps = steps
         result.seconds = round(self.clock() - started, 2)
@@ -785,6 +835,22 @@ def demo_mock_reply(messages: list[dict[str, Any]]) -> ChatResponse:
 def served_model(provider: Provider) -> str:
     """Имя модели, которую провайдер реально отдаёт (deepseek-chat → deepseek-flash, D-24) — одно на всех экранах."""
     return str((provider.extra or {}).get("served_as") or provider.model)
+
+
+_INDEX: dict[tuple[str, float], Index] = {}
+
+
+def entity_index() -> Index:
+    """Справочник названий из clean.db; пересобирается, если clean.db пересобрана."""
+    db = clean_db_path()
+    try:
+        key = (str(db), db.stat().st_mtime)
+    except OSError:
+        return Index([], {}, {})
+    if key not in _INDEX:
+        _INDEX.clear()
+        _INDEX[key] = Index.load(db, load_dictionaries())
+    return _INDEX[key]
 
 
 def build_agent(provider_name: str | None = None) -> Agent:

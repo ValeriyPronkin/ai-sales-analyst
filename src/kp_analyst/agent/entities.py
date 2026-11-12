@@ -1,0 +1,243 @@
+"""Названия городов и клиентов в вопросе: падежи, опечатки, латиница, сокращения, часть названия (I-14, D-40).
+
+Похожее значение находит код, не модель, и молча не подставляет (как год в D-31):
+- одно похожее → вопрос переписывается на точное название, ответ начинается с допущения
+  «„Казан“ в данных нет — считаю: Казань»;
+- несколько похожих → переспрашиваем, модель не вызывается;
+- падеж («в Казани») — не допущение, это то же название.
+
+Справочники — из самих данных (clean.db) и словаря синонимов; литералов из данных в коде нет (D-11).
+"""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from kp_analyst.etl.normalize import Dictionaries
+
+_LAT2CYR = [
+    ("shch", "щ"), ("sch", "щ"), ("yo", "ё"), ("zh", "ж"), ("kh", "х"), ("ts", "ц"), ("ch", "ч"), ("sh", "ш"),
+    ("yu", "ю"), ("ya", "я"), ("a", "а"), ("b", "б"), ("v", "в"), ("g", "г"), ("d", "д"), ("e", "е"), ("z", "з"),
+    ("i", "и"), ("y", "ы"), ("k", "к"), ("l", "л"), ("m", "м"), ("n", "н"), ("o", "о"), ("p", "п"), ("r", "р"),
+    ("s", "с"), ("t", "т"), ("u", "у"), ("f", "ф"), ("h", "х"), ("c", "к"), ("w", "в"), ("x", "кс"), ("j", "й"),
+]  # fmt: skip
+_TOKEN_RE = re.compile(r"[a-zа-яё0-9]+", re.IGNORECASE)
+_QUOTED_RE = re.compile(r"[«\"“]([^»\"”]+)[»\"”]")
+GENERIC_SHARE = 0.02  # слово клиента, которое есть больше чем у 2 % клиентов, — тип («ООО», «Ресторан»), не имя
+MAX_OPTIONS = 5
+
+
+def norm(text: str) -> str:
+    return text.lower().replace("ё", "е")
+
+
+def tokens(text: str) -> list[str]:
+    return [norm(t) for t in _TOKEN_RE.findall(text)]
+
+
+def translit(word: str) -> str:
+    out = word.lower()
+    for lat, cyr in _LAT2CYR:
+        out = out.replace(lat, cyr)
+    return norm(out)
+
+
+def forms(word: str) -> set[str]:
+    """Падежные формы слова названия: «казань» → казани, казанью; «челны» → челнах, челнам…"""
+    w = norm(word)
+    out = {w}
+    if w.endswith("ь"):
+        b = w[:-1]
+        out |= {b + "и", b + "ью"}
+    elif w.endswith(("а", "я")):
+        b = w[:-1]
+        out |= {b + e for e in ("ы", "и", "е", "у", "ю", "ой", "ей")}
+    elif w.endswith(("ий", "ый")):
+        b = w[:-2]
+        out |= {b + e for e in ("его", "ем", "ему", "им", "ого", "ом", "ому", "ым")}
+    elif w.endswith(("ые", "ие")):
+        b = w[:-2]
+        out |= {b + e for e in ("ых", "ым", "ыми", "их", "им", "ими")}
+    elif w.endswith(("ы", "и")):
+        b = w[:-1]
+        out |= {b + e for e in ("ах", "ам", "ами", "ов")}
+    elif w[-1:].isalpha() and w[-1] not in "аеёиоуыэюя":
+        out |= {w + e for e in ("а", "е", "у", "ом")}
+    return out
+
+
+def _distance(a: str, b: str) -> int:
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _typo(word: str, target_forms: set[str]) -> bool:
+    if len(word) < 4:
+        return False
+    limit = 1 if len(word) <= 6 else 2
+    return any(abs(len(word) - len(f)) <= limit and _distance(word, f) <= limit for f in target_forms)
+
+
+@dataclass(frozen=True)
+class Mention:
+    raw: str  # как написано в вопросе
+    kind: str  # region | client
+    options: tuple[str, ...]  # точные названия из данных
+    exact: bool  # то же название (падеж) — не допущение
+
+
+@dataclass
+class Index:
+    regions: list[str]
+    synonyms: dict[str, str]  # norm(написание из словаря) → регион
+    clients: dict[str, set[str]]  # имя клиента → его слова
+    client_vocab: set[str] = field(default_factory=set)  # слова имён, кроме типовых
+
+    @classmethod
+    def load(cls, db: Path, dicts: Dictionaries | None = None) -> Index:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            regions = sorted(r[0] for r in conn.execute("SELECT DISTINCT region FROM clients WHERE region IS NOT NULL"))
+            names = [str(r[0]).strip() for r in conn.execute("SELECT client_name FROM clients WHERE client_name <> ''")]
+        finally:
+            conn.close()
+        synonyms: dict[str, str] = {}
+        for key, canon in (dicts.regions if dicts else {}).items():
+            spelled = " ".join(tokens(key))
+            if spelled and spelled != " ".join(tokens(canon)):
+                synonyms[spelled] = canon
+        clients = {n: set(tokens(n)) for n in names}
+        # Имя — часть в кавычках («Уют-5»); вне кавычек — тип и форма («ООО», «Ресторан»). Без кавычек — все слова,
+        # кроме самых частых (они тоже тип).
+        df: dict[str, int] = {}
+        for toks in clients.values():
+            for t in toks:
+                df[t] = df.get(t, 0) + 1
+        generic = {t for t, n in df.items() if n > GENERIC_SHARE * max(len(clients), 1)}
+        vocab: set[str] = set()
+        for n in names:
+            quoted = _QUOTED_RE.findall(n)
+            words = tokens(" ".join(quoted)) if quoted else [t for t in tokens(n) if t not in generic]
+            vocab |= {t for t in words if not t.isdigit()}
+        return cls(regions, synonyms, clients, vocab)
+
+    # --- города ---------------------------------------------------------------------------------------------
+
+    def _region_hits(self, q_tokens: list[str], raw_tokens: list[str]) -> list[Mention]:
+        hits: list[Mention] = []
+        used: set[int] = set()
+        words = {r: [norm(w) for w in tokens(r)] for r in self.regions}
+        # 1) полное название в любом падеже — точное; синоним из словаря — другое написание
+        for r, ws in sorted(words.items(), key=lambda x: -len(x[1])):
+            n = len(ws)
+            for i in range(len(q_tokens) - n + 1):
+                span = set(range(i, i + n))
+                if used & span:
+                    continue
+                if all(q_tokens[i + k] in forms(ws[k]) for k in range(n)):
+                    hits.append(Mention(" ".join(raw_tokens[i : i + n]), "region", (r,), exact=True))
+                    used |= span
+        for syn, canon in sorted(self.synonyms.items(), key=lambda x: -len(x[0].split())):
+            st = syn.split()
+            for i in range(len(q_tokens) - len(st) + 1):
+                span = set(range(i, i + len(st)))
+                if not used & span and q_tokens[i : i + len(st)] == st:
+                    hits.append(Mention(" ".join(raw_tokens[i : i + len(st)]), "region", (canon,), exact=False))
+                    used |= span
+        # 2) отдельное слово: сокращение, часть составного названия, латиница, опечатка
+        for i, (t, raw) in enumerate(zip(q_tokens, raw_tokens, strict=True)):
+            if i in used:
+                continue
+            options: list[str] = []
+            for r, ws in words.items():
+                initials = "".join(w[0] for w in ws)
+                if len(ws) > 1 and raw.isupper() and t == initials:
+                    options.append(r)
+                elif len(ws) > 1 and len(t) >= 4 and any(t in forms(w) for w in ws):
+                    options.append(r)  # «Челны», «Новгороде»
+                elif re.fullmatch(r"[a-z]+", t) and any(
+                    translit(t) in forms(w) or _typo(translit(t), forms(w)) for w in ws
+                ):
+                    options.append(r)  # латиница
+                elif any(_typo(t, forms(w)) for w in ws) and t not in self.client_vocab:
+                    options.append(r)  # опечатка
+            if options:
+                hits.append(Mention(raw, "region", tuple(sorted(set(options))), exact=False))
+                used.add(i)
+        return hits
+
+    # --- клиенты --------------------------------------------------------------------------------------------
+
+    def _client_hits(self, q_tokens: list[str], raw_text: str) -> list[Mention]:
+        """Имя клиента: подряд идущие слова вопроса, среди них есть число и слово имени («Уют 5», «Сеть Уют-5»)."""
+        hits: list[Mention] = []
+        i = 0
+        while i < len(q_tokens):
+            best: tuple[int, list[str]] | None = None
+            for n in range(min(5, len(q_tokens) - i), 1, -1):
+                gram = q_tokens[i : i + n]
+                if not any(g.isdigit() for g in gram) or not any(g in self.client_vocab for g in gram):
+                    continue
+                found = [name for name, toks in self.clients.items() if set(gram) <= toks]
+                if found:
+                    best = (n, found)
+                    break
+            if best is None:
+                i += 1
+                continue
+            n, found = best
+            raw = _raw_span(raw_text, q_tokens[i : i + n])
+            exact = len(found) == 1 and found[0] in raw_text  # имя целиком, как в данных, — защита скроет его сама
+            hits.append(Mention(raw, "client", tuple(sorted(found)), exact=exact))
+            i += n
+        return hits
+
+    def find(self, question: str) -> list[Mention]:
+        raw_tokens = _TOKEN_RE.findall(question)
+        q_tokens = [norm(t) for t in raw_tokens]
+        return self._client_hits(q_tokens, question) + self._region_hits(q_tokens, raw_tokens)
+
+
+def _raw_span(text: str, toks: list[str]) -> str:
+    pattern = r"[\W_]*".join(re.escape(t) for t in toks)
+    m = re.search(pattern, norm(text))
+    return text[m.start() : m.end()] if m else " ".join(toks)
+
+
+@dataclass
+class Resolution:
+    question: str  # вопрос для модели: другое написание заменено точным названием
+    assumptions: list[str]  # строки допущений — первыми в ответе
+    clarify: str | None  # переспрос, если вариантов несколько
+
+
+def resolve(question: str, index: Index) -> Resolution:
+    assumptions: list[str] = []
+    ambiguous: list[Mention] = []
+    q = question
+    for m in index.find(question):
+        if m.exact:
+            continue
+        if len(m.options) > 1:
+            ambiguous.append(m)
+            continue
+        canon = m.options[0]
+        q = re.sub(rf"(?<!\w){re.escape(m.raw)}(?!\w)", canon.replace("\\", "\\\\"), q, count=1)
+        what = "города" if m.kind == "region" else "клиента"
+        assumptions.append(f"«{m.raw}» — такого {what} в данных нет, считаю: {m.options[0]}.")
+    if ambiguous:
+        parts = []
+        for m in ambiguous:
+            opts = list(m.options[:MAX_OPTIONS])
+            more = f" и ещё {len(m.options) - MAX_OPTIONS}" if len(m.options) > MAX_OPTIONS else ""
+            parts.append(f"«{m.raw}» — в данных несколько похожих: {'; '.join(opts)}{more}.")
+        return Resolution(question, [], " ".join(parts) + " Уточните, какой имеется в виду.")
+    return Resolution(q, assumptions, None)

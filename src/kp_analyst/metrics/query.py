@@ -23,6 +23,7 @@ CLIENT_PREFIX = "client#"
 MANAGER_PREFIX = "manager#"
 OTHER_GROUP = "прочие"
 MAX_LIMIT = 50
+KNOWN_MAX = 30  # «какие есть» — список, только если значений не больше
 EMPTY_STATUS_NOTE_SHARE = 0.01  # D-20: долю пустого статуса пишем, если она больше 1 %
 
 # Измерение → SQL-выражение над `sales s`. Других измерений нет: модель не может подставить своё.
@@ -38,6 +39,7 @@ DIMENSIONS: dict[str, str] = {
 }
 MANAGER_DIMS = ("manager", "crm_manager")
 FIRED_PREFIX = "Клиенты за уволенным менеджером"
+NOT_FOUND_PREFIX = "Не найдено в данных"
 
 DQ_CLASS_TEXT = {
     "duplicate_exact": "дубли строк (исключены из расчёта)",
@@ -82,6 +84,7 @@ class Passport:
     estimates: list[dict[str, Any]] = field(default_factory=list)  # оценки, не факт (I-03: пропуски в данных)
     cohort: dict[str, Any] | None = None  # когорта клиентов (D-38)
     managers: dict[str, dict[str, Any]] = field(default_factory=dict)  # даты приёма/увольнения (D-38)
+    known: dict[str, list[str]] = field(default_factory=dict)  # no_entity: какие значения есть (D-40)
 
 
 @dataclass
@@ -324,6 +327,18 @@ def query(
         codes |= {v for d in MANAGER_DIMS for v in flt.get(d, [])}
         codes |= {v for d in MANAGER_DIMS for v in (coh.filters.get(d, []) if coh else [])}
         managers = manager_info(conn, codes)
+        known: dict[str, list[str]] = {}
+        for m in missing:  # «Перми нет» — какие значения этого измерения есть (если их немного)
+            dim = m.split("=", 1)[0].removeprefix("cohort.")
+            vals = [
+                r[0]
+                for r in conn.execute(
+                    f"SELECT DISTINCT {DIMENSIONS[dim]} FROM sales s WHERE {DIMENSIONS[dim]} IS NOT NULL LIMIT ?",
+                    (KNOWN_MAX + 1,),
+                )
+            ]
+            if len(vals) <= KNOWN_MAX:
+                known[dim] = sorted(str(v) for v in vals)
         if "crm_manager" in by:
             for r in rows:
                 info = managers.get(str(r.get("crm_manager")), {})
@@ -355,7 +370,10 @@ def query(
 
     if missing:
         outcome = "no_entity"
-        caveats.insert(0, f"Не найдено в данных: {', '.join(missing)}.")
+        have = "; ".join(f"есть {d}: {', '.join(v)}" for d, v in known.items())
+        caveats.insert(
+            0, f"{NOT_FOUND_PREFIX}: {', '.join(missing)}." + (f" {have[0].upper()}{have[1:]}." if have else "")
+        )
     elif lines == 0:
         outcome = "no_rows"
     else:
@@ -382,6 +400,7 @@ def query(
         estimates=estimates,
         cohort=coh.as_dict() if coh else None,
         managers=managers,
+        known=known,
     )
     if returns["unmatched_count"] and returns["filtered"]:
         rub = f"{returns['unmatched_amount']:,.0f}".replace(",", " ")
