@@ -1,0 +1,83 @@
+# Провайдеры LLM, цены и лимиты расходов (D-14, D-24).
+# Ключей здесь нет: только имена переменных окружения. Ключи — в .env (не в git).
+# У каждой цены обязательны as_of и source (официальная страница); тест падает, если их нет.
+
+default_provider = "deepseek"
+
+[limits]
+# Общие на все провайдеры, рубли. Проверка — до вызова провайдера (I-12, S3).
+per_question_rub = 5.0
+per_day_rub = 500.0
+per_night_rub = 300.0
+# [Д] «ночь» — работа без людей; окно по Москве. Человек может сдвинуть.
+night_start_msk = "22:00"
+night_end_msk = "08:00"
+
+[fx.usd_rub]
+rate = 82.6617
+as_of = "2026-11-12"
+source = "https://www.cbr.ru/scripts/XML_daily.asp"
+
+[providers.deepseek]
+kind = "openai_compatible"
+base_url = "https://api.deepseek.com"
+# Имя модели выбрал человек (D-14). На 2026-11-12 API принимает его как псевдоним deepseek-flash:
+# в ответе приходит model = "deepseek-flash" (D-24). Цены ниже — от deepseek-flash.
+model = "deepseek-chat"
+served_as = "deepseek-flash"
+api_key_env = "DEEPSEEK_API_KEY"
+
+[providers.deepseek.price]
+currency = "USD"
+unit_tokens = 1_000_000
+# Для лимита берём пик: до вызова не знаем, попадёт ли он во внепиковые часы (D-24).
+input_cache_hit = 0.006
+input_cache_miss = 0.3
+output = 1.2
+offpeak_factor = 0.5
+as_of = "2026-11-12"
+source = "https://api-docs.deepseek.com/quick_start/pricing"
+
+[providers.gigachat]
+kind = "gigachat"
+base_url = "https://gigachat.devices.sberbank.ru/api/v1"
+auth_url = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+scope = "GIGACHAT_API_PERS"
+model = "GigaChat-2-Pro"
+api_key_env = "GIGACHAT_CREDENTIALS"
+# Без сертификата Минцифры — ошибка SSL (D-14).
+ca_bundle = "~/.certs/russian_trusted_root_ca.pem"
+# Строгая json_schema в SDK падает с 500: схему ответа передаём в системной инструкции,
+# ответ валидируем кодом (D-14).
+json_schema_mode = "system_prompt"
+
+[providers.gigachat.price]
+currency = "RUB"
+unit_tokens = 1_000
+# Прайс для юрлиц, синхронный режим, с НДС; вход и выход по одной цене (D-24).
+# Для физлиц (GIGACHAT_API_PERS) оплаты по факту нет — бесплатный объём и пакеты по той же цене за токен.
+input_cache_hit = 0.5
+input_cache_miss = 0.5
+output = 0.5
+offpeak_factor = 1.0
+as_of = "2026-10-07"
+source = "https://developers.sber.ru/docs/ru/gigachat/tariffs/legal-tariffs"
+
+# Справочно, для расчёта экономики (I-24): другие модели GigaChat, ₽ за 1000 токенов, тот же источник.
+[providers.gigachat.alternatives]
+"GigaChat-2" = 0.065
+"GigaChat-2-Max" = 0.65
+
+[providers.mock]
+kind = "mock"
+model = "mock"
+
+[providers.mock.price]
+currency = "RUB"
+unit_tokens = 1_000
+input_cache_hit = 0.0
+input_cache_miss = 0.0
+output = 0.0
+offpeak_factor = 1.0
+as_of = "2026-11-12"
+source = "internal:mock"
