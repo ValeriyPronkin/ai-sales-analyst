@@ -7,11 +7,13 @@ WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 COPY config ./config
+COPY scripts/container_start.sh ./scripts/
 RUN uv sync --frozen --no-dev && chown -R app:app /app
 
 USER app
 ENV PATH="/app/.venv/bin:$PATH" \
     KP_CONFIG=/app/config/providers.toml \
+    KP_CLEAN_DB=/app/build/clean.db \
     PYTHONUNBUFFERED=1
 EXPOSE 8000
-CMD ["uvicorn", "kp_analyst.app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "/app/scripts/container_start.sh"]

@@ -22,6 +22,9 @@ make run                  # http://localhost:8000
 docker compose up --build
 ```
 
+Контейнер при старте сам собирает `clean.db` из `task/data/sales.db` (монтируется только на чтение, ~5 с).
+Нет выгрузки — сервис поднимется, но `/ask` ответит 503. Без ключа и расходов: `KP_PROVIDER=mock docker compose up --build`.
+
 Проверка, что всё работает:
 
 ```sh
@@ -52,7 +55,7 @@ curl -X POST http://localhost:8000/ask -H 'content-type: application/json' \
 | Команда | Что делает |
 |---|---|
 | `make check` | линт, типы, тесты, сверка заглушек и `THIRD_PARTY.md`, gitleaks |
-| `make smoke` | собрать образ, поднять, проверить `/health` |
+| `make smoke` | собрать образ, поднять, проверить `/health`; если данные есть — `/ask` на mock |
 | `make hooks` | поставить pre-commit хук с gitleaks |
 
 ## Ограничения
