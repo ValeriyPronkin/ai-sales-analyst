@@ -14,6 +14,9 @@
   неустойчивые помечаются (`scale_suspect`); у строки — `scale_note`.
 - пропуски (I-03, D-35): рабочие дни склада без строк — `data_gap` на каждый задетый месяц; value — весь
   пропуск `ГГГГ-ММ-ДД..ГГГГ-ММ-ДД`, note — пропущенных рабочих дней в этом месяце; строк и суммы нет.
+- незнакомые и висячие значения (I-05, D-7): у `unknown_value` в note — подсказка «похоже на: …»; код менеджера
+  вне справочника — `unknown_code` (в продажах — строки выручки, в CRM — клиенты), пустой код — `empty_code`.
+  Только находки, строки не меняются. Отчёт с долей выручки — `python -m kp_analyst.etl.dq_report`.
 """
 
 from __future__ import annotations
@@ -25,13 +28,14 @@ import json
 import os
 import sqlite3
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from kp_analyst.config import REPO_ROOT
+from kp_analyst.detectors.dangling import code_hint, code_regions, suggest
 from kp_analyst.detectors.gaps import find_gaps
 from kp_analyst.detectors.scale import detect_and_fix
 from kp_analyst.etl.normalize import Dictionaries, load_dictionaries, parse_date
@@ -345,6 +349,28 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                 note=str(sum(1 for d in gap.dates if d.startswith(month))),
             )
 
+    # Висячие коды менеджеров (I-05): только если справочник менеджеров есть в выгрузке
+    known_codes = set(managers)
+    regions_by_code = code_regions(clients.values())
+    hints: dict[str, str | None] = {}
+    if known_codes:
+        crm_unknown = Counter(
+            str(c["manager_code"])
+            for c in clients.values()
+            if c.get("manager_code") is not None
+            and str(c["manager_code"]).strip()
+            and str(c["manager_code"]) not in known_codes
+        )
+        for code, n in sorted(crm_unknown.items()):
+            findings.add_many(
+                "unknown_code",
+                n,
+                0.0,
+                field_name="clients.manager_code",
+                value=code,
+                note=code_hint(code, regions_by_code),
+            )
+
     sales_rows = []
     revenue_total = 0.0
     for _payload, s in sales.values():
@@ -372,6 +398,9 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                     amount=s["amount"],
                 )
             elif region is None:
+                raw = str(client.get("region") or "")
+                if raw not in hints:
+                    hints[raw] = suggest(raw, dicts.regions)
                 findings.add(
                     "unknown_value",
                     field_name="clients.region",
@@ -380,7 +409,29 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                     warehouse=s["warehouse"],
                     source=s["source"],
                     amount=s["amount"],
-                    note="регион продажи не определён",
+                    note="регион продажи не определён"
+                    + (f"; похоже на: {hints[raw]}" if hints[raw] else "; похожего в словаре нет"),
+                )
+            code = s["manager_code"]
+            if code is None or not str(code).strip():
+                findings.add(
+                    "empty_code",
+                    field_name="manager_code",
+                    period=s["month"],
+                    warehouse=s["warehouse"],
+                    source=s["source"],
+                    amount=s["amount"],
+                )
+            elif known_codes and str(code) not in known_codes:
+                findings.add(
+                    "unknown_code",
+                    field_name="manager_code",
+                    value=code,
+                    period=s["month"],
+                    warehouse=s["warehouse"],
+                    source=s["source"],
+                    amount=s["amount"],
+                    note=code_hint(str(code), regions_by_code),
                 )
             revenue_total += float(s["amount"] or 0.0)
         sales_rows.append(
