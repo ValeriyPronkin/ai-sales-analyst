@@ -239,3 +239,112 @@ def test_index_page_served() -> None:
     assert resp.status_code == 200 and "text/html" in resp.headers["content-type"]
     assert 'id="question"' in resp.text and "/ask" in resp.text and "Считал так" in resp.text
     assert "<script src=" not in resp.text  # без внешних скриптов: страница работает в контуре без интернета
+
+
+# --- правки по просмотру 12.11: год, оговорки, возвраты, имя модели ------------------------------
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("Сколько Самара наторговала в феврале?", ("2025-02", ())),  # синтетика: данные 2025-01…2025-02
+        ("Выручка в январе 2025?", None),
+        ("Выручка в феврале этого года?", None),
+        ("Выручка за 2025-02?", None),
+        ("Какая маржа?", None),
+        ("Выручка в мае?", None),  # мая нет в данных
+    ],
+)
+def test_month_without_year(question: str, expected: tuple[str, tuple[str, ...]] | None) -> None:
+    from kp_analyst.agent.question import month_without_year
+
+    got = month_without_year(question, "2025-01", "2025-02")
+    assert (got.chosen, got.others) == expected if expected else got is None
+
+
+def test_month_without_year_two_years() -> None:
+    from kp_analyst.agent.question import missing_years, month_without_year
+
+    a = month_without_year("Сколько Самара наторговала в феврале?", "2025-01", "2026-10")
+    assert a is not None and (a.chosen, a.others) == ("2026-02", ("2025-02",))
+    assert "2025-02" in a.hint() and "Год не указан — считаю 2026-02" in a.hint()
+    assert missing_years("Год не указан — считаю 2026-02: 4,63 млн ₽.", a) == ["2025-02"]
+    assert missing_years("Год не указан — считаю 2026-02: 4,63 млн. За 2025-02: 4,1 млн.", a) == []
+
+
+def _q(month: str) -> ChatResponse:
+    return tool_call({"filters": {"region": "Альфа"}, "month_from": month, "month_to": month})
+
+
+def test_question_without_year_names_assumption(
+    tmp_path: Path, clean_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """В данных два «февраля» → подсказка модели; ответ без второго года — повтор."""
+    import kp_analyst.agent.loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, "data_coverage", lambda: ("2024-01", "2025-02"))
+    agent, mock = make_agent(
+        tmp_path,
+        clean_db,
+        scripted(
+            _q("2025-02"),
+            text("Год не указан — считаю 2025-02. Выручка Альфы — 300 ₽."),
+            _q("2024-02"),
+            text("Год не указан — считаю 2025-02. Выручка Альфы — 300 ₽. За 2024-02 данных нет."),
+        ),
+    )
+    r = agent.ask("Сколько Альфа наторговала в феврале?")
+    first = mock.calls[0]
+    assert any(m["role"] == "system" and "2024-02" in m["content"] for m in first[1:])  # подсказка о годах
+    assert "Год не указан" in mock.calls[2][-1]["content"]  # повтор: не дан второй год
+    assert r.status == "ok" and r.issues == []
+
+
+def test_year_still_missing_after_retry_is_flagged(
+    tmp_path: Path, clean_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import kp_analyst.agent.loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, "data_coverage", lambda: ("2024-01", "2025-02"))
+    agent, _ = make_agent(tmp_path, clean_db, scripted(_q("2025-02"), text("Выручка Альфы — 300 ₽.")))
+    r = agent.ask("Сколько Альфа наторговала в феврале?")
+    assert r.status == "unverified" and "не назван год" in r.issues[0]
+
+
+def test_unproven_no_effect_claim_retried(tmp_path: Path, clean_db: Path) -> None:
+    agent, mock = make_agent(
+        tmp_path,
+        clean_db,
+        scripted(
+            tool_call({}),
+            text("Выручка 2 000 ₽. Клиенты без CRM на итог не влияют."),
+            text("Выручка 2 000 ₽. Есть продажи клиентов без CRM, их регион не известен."),
+        ),
+    )
+    r = agent.ask("Выручка?")
+    assert "не влияют" in mock.calls[-1][-1]["content"] and r.status == "ok"
+
+
+def test_returns_reach_model_and_passport(tmp_path: Path, clean_db: Path) -> None:
+    agent, mock = make_agent(
+        tmp_path,
+        clean_db,
+        scripted(
+            tool_call({"filters": {"region": "Альфа"}, "month_from": "2025-02", "month_to": "2025-02"}),
+            text("300 ₽; возвраты 30 ₽, не вычтены."),
+        ),
+    )
+    r = agent.ask("Выручка Альфы за 2025-02?")
+    tool_msg = json.loads(next(m["content"] for m in mock.calls[-1] if m["role"] == "tool"))
+    assert tool_msg["returns"]["amount"] == 30.0 and r.status == "ok"
+    assert r.passports[0]["returns"]["amount"] == 30.0
+
+
+def test_same_model_name_in_header_and_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kp_analyst.agent.loop import served_model
+    from kp_analyst.app import app
+
+    monkeypatch.delenv("KP_PROVIDER", raising=False)
+    health = TestClient(app).get("/health").json()
+    cfg = load_config().provider()
+    assert health["model"] == served_model(cfg) == (cfg.extra or {}).get("served_as", cfg.model)

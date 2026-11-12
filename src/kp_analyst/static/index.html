@@ -116,7 +116,7 @@ function renderAnswer(text) {
 }
 
 const STATUS = {
-  unverified: ["warn", "Есть числа без подтверждения данными — они помечены"],
+  unverified: ["warn", "Часть ответа не подтверждена"],
   no_answer: ["warn", "Не досчитано: не уложились в лимит времени или шагов"],
   budget: ["bad", "Лимит расходов на модель"],
   error: ["bad", "Ошибка"],
@@ -130,6 +130,10 @@ function periodText(p) {
   if (!p || (!p.month_from && !p.month_to)) return "весь период данных";
   return p.month_from === p.month_to ? p.month_from : `${p.month_from || "…"} — ${p.month_to || "…"}`;
 }
+function returnsText(r) {
+  if (!r || r.amount === undefined) return "нет данных";
+  return `${rub(r.amount)} (${Number(r.count).toLocaleString("ru-RU")} шт., ${esc(r.basis)}) — ${esc(r.note)}`;
+}
 function renderPassport(p, n) {
   const caveats = (p.caveats || []).length ? "<ul>" + p.caveats.map((c) => `<li>${esc(c)}</li>`).join("") + "</ul>" : "нет";
   const exports = (p.source?.exports || []).map((e) => `${esc(e.file)} (sha256 ${esc(e.sha256)}…)`).join(", ");
@@ -140,6 +144,7 @@ function renderPassport(p, n) {
     <dt>Фильтры</dt><dd>${esc(filtersText(p.filters))}</dd>
     <dt>Период</dt><dd>${esc(periodText(p.period))}; в данных ${esc(periodText(p.data_coverage))}</dd>
     <dt>Строк</dt><dd>${Number(p.lines).toLocaleString("ru-RU")}${p.groups > 1 ? `, групп ${p.groups}` : ""}</dd>
+    <dt>Возвраты</dt><dd>${returnsText(p.returns)}</dd>
     <dt>Оговорки</dt><dd>${caveats}</dd>
     <dt>Источник</dt><dd>${esc(p.source?.db)}, собрана ${esc(p.source?.built_at)}; выгрузка: ${exports}</dd>
     <dt>SQL</dt><dd><pre>${esc(p.sql)}\n-- параметры: ${esc(JSON.stringify(p.params))}</pre></dd>
@@ -148,7 +153,8 @@ function renderPassport(p, n) {
 
 function renderResult(card, question, r) {
   const [cls, text] = STATUS[r.status] || [];
-  const badge = cls ? `<div class="badge ${cls}">${esc(text)}</div>` : "";
+  const why = (r.issues || []).length ? ": " + r.issues.join("; ") : "";
+  const badge = cls ? `<div class="badge ${cls}">${esc(text + why)}</div>` : "";
   const pass = (r.passports || []).length
     ? `<details><summary>Считал так (${r.passports.length})</summary>${r.passports.map((p, i) => renderPassport(p, i + 1)).join("")}</details>`
     : "";

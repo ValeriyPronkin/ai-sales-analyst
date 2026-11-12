@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from kp_analyst import __version__
 from kp_analyst.agent import build_agent
+from kp_analyst.agent.loop import served_model
 from kp_analyst.config import load_config
 from kp_analyst.metrics.query import clean_db_path
 
@@ -33,7 +34,8 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "version": __version__,
         "provider": provider.name,
-        "model": provider.model,
+        "model": served_model(provider),
+        "model_alias": provider.model,
         "llm_key_present": provider.has_key(),
         "data_ready": clean_db_path().exists(),
     }

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -16,8 +17,9 @@ from typing import Any
 
 import httpx
 
-from kp_analyst.agent.numbers import collect_sources, mark_unverified, unverified_numbers
-from kp_analyst.config import load_config
+from kp_analyst.agent.numbers import Number, collect_sources, mark_unverified, unverified_numbers
+from kp_analyst.agent.question import MonthAssumption, missing_years, month_without_year
+from kp_analyst.config import Provider, load_config
 from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, MockProvider, RawDataError, Usage
 from kp_analyst.metrics.query import DIMENSIONS, QueryError, QueryResult, query
@@ -69,18 +71,30 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 считай проценты: доли групп уже есть в поле share_pct; если нужно другое число — вызови инструмент ещё раз.
 2. outcome=no_entity — такого значения нет в данных: скажи об этом и назови, что есть. outcome=no_rows — за \
 период данных нет: скажи об этом и укажи период, за который данные есть (data_coverage).
-3. Если в caveats есть оговорки, которые меняют вывод, — упомяни их одной фразой.
+3. Если в caveats есть оговорки, которые меняют вывод, — перескажи их одной фразой с суммой, как есть. \
+Не пиши, что оговорка «не влияет» на итог: по данным это не проверить.
 4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…).
 5. Сейчас умеешь считать только выручку. Если вопрос о другом (маржа, остатки, план) — скажи прямо, что \
 этих данных пока нет, и предложи, что можешь посчитать по выручке. Ничего не выдумывай.
-6. Месяцы — в формате ГГГГ-ММ. Если месяц в вопросе без года, возьми последний такой месяц в данных.
+6. Месяцы — в формате ГГГГ-ММ. Если месяц в вопросе без года, возьми последний такой месяц в данных и назови допущение.
+7. Возвраты (поле returns) не вычтены из выручки: назови их сумму за тот же период и срез одной строкой.
 
 Регионы в данных: {regions}. Данные покрывают месяцы {coverage}."""
 
-RETRY_PROMPT = (
+RETRY_NUMBERS = (
     "В ответе есть числа, которых нет в результатах инструмента: {numbers}. Либо получи их вызовом "
-    "query_revenue, либо убери из ответа. Не считай сам. Дай ответ заново."
+    "query_revenue, либо убери из ответа. Не считай сам."
 )
+RETRY_YEAR = (
+    "Год в вопросе не указан. Первой строкой напиши «Год не указан — считаю {chosen}», а вариант за {others} дай "
+    "одной строкой в конце (вызови инструмент и за {others})."
+)
+RETRY_CLAIM = (
+    "Ты пишешь «{claim}» — по данным это не проверить. Перескажи оговорку как есть: сколько и на какую сумму, "
+    "без вывода о влиянии."
+)
+# «на итог не влияет», «не сказывается», «не затрагивает» — недоказуемо по нашим данным
+UNPROVEN_CLAIM = re.compile(r"не\s+(?:влия|сказыва|затрагива|отража)\w*", re.IGNORECASE)
 
 
 @dataclass
@@ -90,6 +104,7 @@ class AskResult:
     answer: str
     passports: list[dict[str, Any]] = field(default_factory=list)
     unverified: list[str] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)  # что не исправилось после повтора (кроме чисел)
     steps: int = 0
     seconds: float = 0.0
     cost_rub: float = 0.0
@@ -121,6 +136,7 @@ def tool_payload(result: QueryResult) -> dict[str, Any]:
         "period": p.period,
         "data_coverage": p.data_coverage,
         "caveats": p.caveats,
+        "returns": {k: p.returns[k] for k in ("amount", "count", "basis", "note") if k in p.returns},
     }
 
 
@@ -153,14 +169,38 @@ def run_tool(arguments: str | dict[str, Any] | None) -> QueryResult:
     )
 
 
-def _system_prompt() -> str:
-    regions = sorted(set(load_dictionaries().regions.values()))
+def data_coverage() -> tuple[str | None, str | None]:
     try:
         cov = query("revenue").passport.data_coverage
-        coverage = f"с {cov['month_from']} по {cov['month_to']}"
     except QueryError:
-        coverage = "неизвестно (нет clean.db)"
+        return None, None
+    return cov["month_from"], cov["month_to"]
+
+
+def _system_prompt(cov_from: str | None, cov_to: str | None) -> str:
+    regions = sorted(set(load_dictionaries().regions.values()))
+    coverage = f"с {cov_from} по {cov_to}" if cov_from else "неизвестно (нет clean.db)"
     return SYSTEM_PROMPT.format(regions=", ".join(regions), coverage=coverage)
+
+
+def answer_issues(
+    text: str, payloads: list[dict[str, Any]], question: str, assumption: MonthAssumption | None
+) -> tuple[list[Number], list[str], list[str]]:
+    """Что не так с ответом: числа без источника; подсказки для повтора; короткие названия проблем."""
+    bad = unverified_numbers(text, collect_sources([*payloads, question]))
+    prompts: list[str] = []
+    issues: list[str] = []
+    if bad:
+        prompts.append(RETRY_NUMBERS.format(numbers=", ".join(n.raw for n in bad)))
+    if assumption and missing_years(text, assumption):
+        others = ", ".join(assumption.others) or "другие годы"
+        prompts.append(RETRY_YEAR.format(chosen=assumption.chosen, others=others))
+        issues.append(f"не назван год или второй вариант: {', '.join(missing_years(text, assumption))}")
+    claim = UNPROVEN_CLAIM.search(text)
+    if claim:
+        prompts.append(RETRY_CLAIM.format(claim=claim.group(0)))
+        issues.append(f"недоказуемое утверждение: «{claim.group(0)}»")
+    return bad, prompts, issues
 
 
 class Agent:
@@ -179,10 +219,14 @@ class Agent:
     def ask(self, question: str, question_id: str | None = None) -> AskResult:
         qid = question_id or uuid.uuid4().hex[:12]
         started = self.clock()
+        cov_from, cov_to = data_coverage()
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _system_prompt()},
+            {"role": "system", "content": _system_prompt(cov_from, cov_to)},
             {"role": "user", "content": question},
         ]
+        assumption = month_without_year(question, cov_from, cov_to)
+        if assumption:
+            messages.append({"role": "system", "content": assumption.hint()})
         payloads: list[dict[str, Any]] = []
         passports: list[dict[str, Any]] = []
         retried = False
@@ -205,17 +249,15 @@ class Agent:
                         messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": content})
                     continue
                 last_text = (resp.content or "").strip()
-                sources = collect_sources([*payloads, question])
-                bad = unverified_numbers(last_text, sources)
-                if bad and not retried:
+                bad, prompts, issues = answer_issues(last_text, payloads, question, assumption)
+                if prompts and not retried:
                     retried = True
                     messages.append({"role": "assistant", "content": last_text})
-                    numbers = ", ".join(n.raw for n in bad)
-                    messages.append({"role": "user", "content": RETRY_PROMPT.format(numbers=numbers)})
+                    messages.append({"role": "user", "content": " ".join(prompts) + " Дай ответ заново."})
                     continue
-                status = "unverified" if bad else "ok"
+                status = "unverified" if bad or issues else "ok"
                 answer = mark_unverified(last_text, bad) if bad else last_text
-                result = AskResult(qid, status, answer, passports, [n.raw for n in bad])
+                result = AskResult(qid, status, answer, passports, [n.raw for n in bad], issues)
                 break
         except BudgetExceeded as exc:
             result = AskResult(qid, "budget", f"Ответ не получен: {exc}.", passports)
@@ -239,7 +281,7 @@ class Agent:
         result.steps = steps
         result.seconds = round(self.clock() - started, 2)
         result.cost_rub = round(self.llm.ledger.spent_question(qid), 4)
-        result.model = model or self.llm.provider_cfg.model
+        result.model = model or served_model(self.llm.provider_cfg)
         return result
 
     def _call_tool(
@@ -269,6 +311,11 @@ def demo_mock_reply(messages: list[dict[str, Any]]) -> ChatResponse:
         return ChatResponse(f"Выручка: {total} ₽ (mock: итог по всем данным).", usage=Usage(), model="mock")
     call = {"id": "mock-1", "type": "function", "function": {"name": TOOL_NAME, "arguments": "{}"}}
     return ChatResponse(None, tool_calls=[call], usage=Usage(), model="mock")
+
+
+def served_model(provider: Provider) -> str:
+    """Имя модели, которую провайдер реально отдаёт (deepseek-chat → deepseek-flash, D-24) — одно на всех экранах."""
+    return str((provider.extra or {}).get("served_as") or provider.model)
 
 
 def build_agent(provider_name: str | None = None) -> Agent:

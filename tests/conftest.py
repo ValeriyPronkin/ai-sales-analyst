@@ -38,6 +38,8 @@ def make_source(path: Path) -> Path:
           manager_code TEXT, segment TEXT, phone TEXT, created_at TEXT, is_active TEXT);
         CREATE TABLE managers (manager_code TEXT, fio TEXT, region TEXT, phone TEXT, hire_date TEXT,
           fire_date TEXT);
+        CREATE TABLE returns (return_id TEXT, return_date TEXT, order_id TEXT, product_id INTEGER, qty REAL,
+          amount REAL, reason_code TEXT, comment TEXT);
         """
     )
     sales = [
@@ -58,6 +60,15 @@ def make_source(path: Path) -> Path:
     conn.execute(
         "INSERT INTO managers VALUES (?,?,?,?,?,?)",
         ("M7", MANAGER_FIO, "Альфа", "+79000000000", "2020-01-01", None),
+    )
+    # Возвраты: Бета 2025-01, Альфа 2025-02, и один — на заказ, которого нет в выгрузке (2025-02)
+    conn.executemany(
+        "INSERT INTO returns VALUES (?,?,?,?,?,?,?,?)",
+        [
+            ("R-1", "2025-01-20", "O-2", 10, 1.0, 50.0, "R01", ""),
+            ("R-2", "2025-02-05", RAW_ORDER_ID, 10, 1.0, 30.0, "R02", ""),
+            ("R-3", "2025-02-07", "ЗК-NOPE", 10, 1.0, 7.0, "R03", "ручной ввод"),
+        ],
     )
     conn.commit()
     conn.close()

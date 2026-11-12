@@ -43,6 +43,13 @@ DQ_CLASS_TEXT = {
 }
 
 
+# Находки, из-за которых у продаж не известен регион (в срезе по региону их нельзя ни учесть, ни исключить).
+REGION_UNKNOWN_CLASSES = {
+    "client_not_in_crm": "Продажи клиентов, которых нет в CRM,",
+    "unknown_value": "Продажи с регионом не из справочника",
+}
+
+
 class QueryError(ValueError):
     """Запрос нельзя выполнить: неизвестная метрика, измерение или период."""
 
@@ -60,6 +67,7 @@ class Passport:
     params: list[Any]
     source: dict[str, Any]
     caveats: list[str] = field(default_factory=list)
+    returns: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -91,12 +99,13 @@ def _connect(db: Path) -> sqlite3.Connection:
 
 
 def _revenue_formula() -> str:
+    """Формула для человека: названия статусов, без кодов (коды — в SQL паспорта)."""
     st = load_dictionaries().status
-    codes = ", ".join(str(c) for c in sorted(st.shipped))
-    empty = " и пустой" if st.empty_is_revenue else ""
+    lb = st.labels
+    included = lb["shipped"] + (f" и {lb['empty']}" if st.empty_is_revenue else "")
     return (
-        f"Сумма поля amount по строкам заказов со статусами {codes}{empty}; отмены и тестовые не входят; "
-        "возвраты не вычитаются (показываются отдельно); дубли строк исключены (D-20)."
+        f"Сумма продаж по заказам: {included}. Не входят: {lb['cancelled']} и {lb['test']}. "
+        "Повторяющиеся строки выгрузки исключены. Возвраты не вычитаются — их сумма показана отдельно."
     )
 
 
@@ -187,7 +196,8 @@ def query(
 
         cov_min, cov_max = conn.execute("SELECT MIN(month), MAX(month) FROM sales").fetchone()
         meta = dict(conn.execute("SELECT key, value FROM build_meta").fetchall())
-        caveats = _caveats(conn, where_sql, params, month_from, month_to, cov_min, cov_max, total)
+        caveats = _caveats(conn, where_sql, params, month_from, month_to, cov_min, cov_max, total, flt)
+        returns = _returns(conn, flt, month_from, month_to)
     finally:
         conn.close()
 
@@ -216,7 +226,15 @@ def query(
             "exports": [{"file": s["file"], "sha256": s["sha256"][:12]} for s in sources],
         },
         caveats=caveats,
+        returns=returns,
     )
+    if returns["unmatched_count"] and returns["filtered"]:
+        rub = f"{returns['unmatched_amount']:,.0f}".replace(",", " ")
+        caveats.append(
+            "Возвраты за период, которые ссылаются на заказы не из выгрузки: "
+            f"{returns['unmatched_count']} на {rub} ₽ — "
+            "к какому региону, клиенту или складу они относятся, не известно; в сумму возвратов выше не вошли."
+        )
     return QueryResult(outcome, "revenue", "RUB", round(total, 2), lines, by, rows, passport)
 
 
@@ -229,8 +247,10 @@ def _caveats(
     cov_min: str | None,
     cov_max: str | None,
     total: float,
+    flt: dict[str, list[str]] | None = None,
 ) -> list[str]:
     notes: list[str] = []
+    by_region = bool(flt and "region" in flt and UNKNOWN_REGION not in flt["region"])
     if cov_min and month_from and month_from < cov_min:
         notes.append(f"Данные начинаются с {cov_min}; более ранние месяцы не учтены.")
     if cov_max and month_to and month_to > cov_max:
@@ -259,5 +279,55 @@ def _caveats(
     ):
         text = DQ_CLASS_TEXT.get(cls, cls)
         rub = f"{amount:,.0f}".replace(",", " ")
-        notes.append(f"В периоде по всей выгрузке: {text} — {n} строк на {rub} ₽.")
+        if by_region and cls in REGION_UNKNOWN_CLASSES:
+            # Регион этих продаж не известен: утверждать «на выбранный регион не влияет» нельзя.
+            notes.append(
+                f"{REGION_UNKNOWN_CLASSES[cls]} за период — {n} строк на {rub} ₽: регион у них не известен, они могут "
+                f"относиться к любому региону, в том числе к выбранному. Итог может быть больше, до {rub} ₽."
+            )
+        else:
+            notes.append(f"В периоде по всей выгрузке: {text} — {n} строк на {rub} ₽.")
     return notes
+
+
+def _returns(
+    conn: sqlite3.Connection, flt: dict[str, list[str]], month_from: str | None, month_to: str | None
+) -> dict[str, Any]:
+    """Возвраты в том же срезе, по дате возврата (D-20: отдельной строкой).
+
+    Регион, клиент, менеджер и склад возврата — через его заказ.
+    """
+    order_dims = [d for d in DIMENSIONS if d != "month"]
+    cols = ", ".join(f"MIN({DIMENSIONS[d]}) AS {d}" for d in order_dims)
+    sub = f"SELECT s.order_id, {cols} FROM sales s GROUP BY s.order_id"
+    where, params = ["1 = 1"], []
+    if month_from:
+        where.append("r.month >= ?")
+        params.append(month_from)
+    if month_to:
+        where.append("r.month <= ?")
+        params.append(month_to)
+    period_where, period_params = list(where), list(params)
+    filtered = False
+    for dim, values in flt.items():
+        col = "r.month" if dim == "month" else f"o.{dim}"
+        filtered = filtered or dim != "month"
+        where.append(f"{col} IN ({','.join('?' * len(values))})")
+        params.extend(values)
+    base = f"FROM returns r LEFT JOIN ({sub}) o ON o.order_id = r.order_id"
+    count, amount = conn.execute(
+        f"SELECT COUNT(*), COALESCE(SUM(r.amount), 0) {base} WHERE {' AND '.join(where)}", params
+    ).fetchone()
+    un_count, un_amount = conn.execute(
+        f"SELECT COUNT(*), COALESCE(SUM(r.amount), 0) {base} WHERE {' AND '.join(period_where)} AND o.order_id IS NULL",
+        period_params,
+    ).fetchone()
+    return {
+        "amount": round(float(amount), 2),
+        "count": int(count),
+        "basis": "по дате возврата",
+        "note": "не вычтены из выручки",
+        "filtered": filtered,
+        "unmatched_count": int(un_count),
+        "unmatched_amount": round(float(un_amount), 2),
+    }

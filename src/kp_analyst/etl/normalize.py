@@ -6,7 +6,7 @@ import datetime as dt
 import os
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +49,14 @@ class StatusRules:
     cancelled: frozenset[int]
     test: frozenset[int]
     empty_is_revenue: bool
+    labels: dict[str, str] = field(
+        default_factory=lambda: {
+            "shipped": "отгруженные",
+            "cancelled": "отменённые",
+            "test": "тестовые",
+            "empty": "без статуса",
+        }
+    )
 
     def classify(self, status: Any) -> tuple[str, bool]:
         """Статус → (класс, входит ли в выручку). Неизвестный статус в выручку не входит (D-20)."""
@@ -94,5 +102,6 @@ def load_dictionaries(path: Path | None = None) -> Dictionaries:
         cancelled=frozenset(int(x) for x in st["cancelled"]),
         test=frozenset(int(x) for x in st["test"]),
         empty_is_revenue=bool(st["empty_is_revenue"]),
+        **({"labels": {str(k): str(v) for k, v in st["labels"].items()}} if "labels" in st else {}),
     )
     return Dictionaries(regions=regions, status=rules)
