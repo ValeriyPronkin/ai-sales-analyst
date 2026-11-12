@@ -1,20 +1,22 @@
-"""HTTP-сервис: /health и POST /ask (S4)."""
+"""HTTP-сервис: страница вопроса (/), /health и POST /ask (S4, S5)."""
 
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from kp_analyst import __version__
-from kp_analyst.agent import Agent, demo_mock_reply
+from kp_analyst.agent import build_agent
 from kp_analyst.config import load_config
-from kp_analyst.llm import LLM, MockProvider
 from kp_analyst.metrics.query import clean_db_path
 
 app = FastAPI(title="kp-analyst", version=__version__)
+INDEX_HTML = Path(__file__).parent / "static" / "index.html"
 
 
 def provider_name() -> str | None:
@@ -41,15 +43,14 @@ class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
 
 
-def make_agent() -> Agent:
-    config = load_config()
-    name = provider_name()
-    mock = MockProvider(demo_mock_reply) if config.provider(name).kind == "mock" else None
-    return Agent(LLM(config, provider_name=name, provider=mock))
-
-
 @app.post("/ask")
 def ask(req: AskRequest) -> dict[str, Any]:
     if not clean_db_path().exists():
         raise HTTPException(503, "нет данных: сначала `make build`")
-    return make_agent().ask(req.question).to_dict()
+    return build_agent(provider_name()).ask(req.question).to_dict()
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    """Одна страница: поле вопроса, ответ, «Считал так», цена и время (D-23: без обязательных настроек)."""
+    return INDEX_HTML.read_text(encoding="utf-8")

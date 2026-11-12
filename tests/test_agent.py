@@ -191,6 +191,15 @@ def test_deadline_stops_loop(tmp_path: Path, clean_db: Path) -> None:
     assert r.status == "no_answer" and len(mock.calls) <= 3
 
 
+def test_provider_failure_is_an_answer(tmp_path: Path, clean_db: Path) -> None:
+    def boom(_messages: list[dict[str, Any]]) -> ChatResponse:
+        raise RuntimeError("нет ключа в переменной DEEPSEEK_API_KEY")
+
+    agent, _ = make_agent(tmp_path, clean_db, boom)
+    r = agent.ask("Выручка?")
+    assert r.status == "error" and "Модель недоступна" in r.answer
+
+
 def test_budget_refusal_is_an_answer(tmp_path: Path, clean_db: Path) -> None:
     agent, mock = make_agent(tmp_path, clean_db, scripted(text("x")))
     agent.llm.ledger.record(dt.datetime(2026, 11, 12, 9, 0, tzinfo=MSK), "q-limit", "deepseek", "m", 4.9999)
@@ -221,3 +230,12 @@ def test_ask_without_data_is_503(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("KP_CLEAN_DB", str(tmp_path / "missing.db"))
     assert TestClient(app).post("/ask", json={"question": "?"}).status_code == 503
     assert TestClient(app).post("/ask", json={"question": ""}).status_code == 422
+
+
+def test_index_page_served() -> None:
+    from kp_analyst.app import app
+
+    resp = TestClient(app).get("/")
+    assert resp.status_code == 200 and "text/html" in resp.headers["content-type"]
+    assert 'id="question"' in resp.text and "/ask" in resp.text and "Считал так" in resp.text
+    assert "<script src=" not in resp.text  # без внешних скриптов: страница работает в контуре без интернета

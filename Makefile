@@ -13,9 +13,10 @@ run: install
 build: install
 	uv run python -m kp_analyst.etl.build
 
-## STUB: eval-runner — раннер eval появится в S5
-eval:
-	@echo "make eval: раннер ещё не реализован (S5)" >&2; exit 1
+## Прогон кейсов eval/cases.toml через агента (модель по умолчанию; без расходов — KP_PROVIDER=mock).
+## Отчёт — build/eval/latest.json. Один кейс: make eval ONLY=O-01
+eval: install
+	uv run $(if $(wildcard .env),--env-file .env,) python -m kp_analyst.evaluation $(if $(ONLY),--only $(ONLY),) $(if $(KP_PROVIDER),--provider $(KP_PROVIDER),)
 
 ## Всё, что проверяет CI, кроме смоука в Docker
 check: lint types test stubs third-party secrets

@@ -13,9 +13,12 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+import httpx
+
 from kp_analyst.agent.numbers import collect_sources, mark_unverified, unverified_numbers
+from kp_analyst.config import load_config
 from kp_analyst.etl.normalize import load_dictionaries
-from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, RawDataError, Usage
+from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, MockProvider, RawDataError, Usage
 from kp_analyst.metrics.query import DIMENSIONS, QueryError, QueryResult, query
 
 MAX_STEPS = 6
@@ -217,6 +220,10 @@ class Agent:
             result = AskResult(qid, "budget", f"Ответ не получен: {exc}.", passports)
         except RawDataError as exc:
             result = AskResult(qid, "error", f"Ответ не получен: защита данных остановила вызов ({exc}).", passports)
+        except (httpx.HTTPError, RuntimeError, NotImplementedError) as exc:
+            # Нет ключа, сеть, таймаут, 5xx провайдера — ответ со статусом, а не 500. Текст ключа сюда не попадает:
+            # ключ только в заголовке запроса, а в сообщениях httpx — URL и код ответа.
+            result = AskResult(qid, "error", f"Модель недоступна: {type(exc).__name__}: {str(exc)[:200]}", passports)
 
         if result is None:
             note = "Не досчитано: упёрлись в лимит шагов или времени (D-23)."
@@ -261,3 +268,10 @@ def demo_mock_reply(messages: list[dict[str, Any]]) -> ChatResponse:
         return ChatResponse(f"Выручка: {total} ₽ (mock: итог по всем данным).", usage=Usage(), model="mock")
     call = {"id": "mock-1", "type": "function", "function": {"name": TOOL_NAME, "arguments": "{}"}}
     return ChatResponse(None, tool_calls=[call], usage=Usage(), model="mock")
+
+
+def build_agent(provider_name: str | None = None) -> Agent:
+    """Агент из конфига. Провайдер mock — детерминированный ответ без сети (demo_mock_reply)."""
+    config = load_config()
+    mock = MockProvider(demo_mock_reply) if config.provider(provider_name).kind == "mock" else None
+    return Agent(LLM(config, provider_name=provider_name, provider=mock))
