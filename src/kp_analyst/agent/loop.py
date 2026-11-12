@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from kp_analyst.agent.numbers import Number, collect_sources, mark_unverified, unverified_numbers
+from kp_analyst.agent.numbers import Number, collect_sources, extract_numbers, mark_unverified, unverified_numbers
 from kp_analyst.agent.question import (
     CLARIFY_TEXT,
     MONTH_NAMES,
@@ -120,6 +120,27 @@ GAP_WORDS = re.compile(r"пропуск|не\s+выгру[зж]|нет\s+дан�
 GAP_DATES = re.compile(r"(\d{2})\.(\d{2})–(\d{2})\.(\d{2})\.\d{4}")
 
 
+RETRY_ESTIMATE = (
+    "Число {num} — оценка инструмента, а не факт. Назови его оценкой (например, «≈ … по оценке») и скажи, "
+    "как посчитано: {formula}."
+)
+ESTIMATE_WORDS = re.compile(r"оцен|≈|~|примерно|около|ориентировочно|порядка", re.IGNORECASE)
+ESTIMATE_FIELDS = ("estimate_missing", "estimate_month_full")
+
+
+def estimate_unlabelled(text: str, payloads: list[dict[str, Any]]) -> tuple[str, str] | None:
+    """Число-оценка из инструмента названо в ответе как факт (без «оценка», «≈», «примерно»)."""
+    if ESTIMATE_WORDS.search(text):
+        return None
+    for p in payloads:
+        for est in p.get("estimates", []):
+            values = [float(est[k]) for k in ESTIMATE_FIELDS if k in est]
+            for num in extract_numbers(text):
+                if any(abs(abs(v) - e) <= tol + 1e-9 * e for v, tol in num.candidates for e in values):
+                    return num.raw, str(est.get("formula", ""))
+    return None
+
+
 def gap_mentioned(text: str, note: str) -> bool:
     """В ответе сказано о пропуске и названы его первый и последний день (в любом виде: «04.08», «4 августа»)."""
     m = GAP_DATES.search(note)
@@ -174,6 +195,7 @@ def tool_payload(result: QueryResult) -> dict[str, Any]:
         "data_coverage": p.data_coverage,
         "caveats": p.caveats,
         "returns": {k: p.returns[k] for k in ("amount", "count", "basis", "note") if k in p.returns},
+        "estimates": p.estimates,
     }
 
 
@@ -262,10 +284,17 @@ def understood_text(u: dict[str, Any]) -> str:
     """«Понял как: Казань, февраль 2026, выручка» — из того, что реально посчитано."""
     f = u.get("filters") or {}
     parts = [", ".join(f["region"]) if f.get("region") else "все регионы"]
-    parts += [f"{_FILTER_TEXT.get(d, d)} {', '.join(v)}" for d, v in f.items() if d != "region"]
+    parts += [f"{_FILTER_TEXT.get(d, d)} {', '.join(v)}" for d, v in f.items() if d not in ("region", "month")]
     mf, mt = u.get("month_from"), u.get("month_to")
-    if mf and mt:
-        parts.append(_month_text(mf) if mf == mt else f"{_month_text(mf)} — {_month_text(mt)}")
+    if f.get("month"):
+        parts.append(" и ".join(_month_text(m) for m in f["month"]))
+    elif mf and mt:
+        if mf == mt:
+            parts.append(_month_text(mf))
+        elif mf[:4] == mt[:4]:
+            parts.append(f"{MONTH_NAMES[int(mf[5:7])]} — {_month_text(mt)}")
+        else:
+            parts.append(f"{_month_text(mf)} — {_month_text(mt)}")
     elif mf or mt:
         parts.append(f"с {_month_text(mf)}" if mf else f"по {_month_text(mt or '')}")
     else:
@@ -302,6 +331,35 @@ def with_understood_line(answer: str, line: str | None) -> str:
     return "Понял как: без расчёта по данным.\n\n" + answer
 
 
+def _next_month(ym: str) -> str:
+    y, m = int(ym[:4]), int(ym[5:7])
+    return f"{y + 1:04d}-01" if m == 12 else f"{y:04d}-{m + 1:02d}"
+
+
+def months_to_period(filters: dict[str, Any], args: dict[str, Any]) -> None:
+    """Месяцы фильтром → период (D-36): паспорт, оговорки и «Понял как» считаются за эти месяцы, а не за всю выгрузку.
+
+    Подряд идущие месяцы («июль и август») — целиком в период, фильтр убирается. Месяцы с разрывом остаются фильтром,
+    а период сужается до первого и последнего из них.
+    """
+    raw = filters.get("month")
+    if raw is None:
+        return
+    months = sorted({str(m) for m in (raw if isinstance(raw, list) else [raw])})
+    if not months or not all(_month_ok(m) for m in months):
+        return
+    lo = max(months[0], args.get("month_from") or months[0])
+    hi = min(months[-1], args.get("month_to") or months[-1])
+    args["month_from"], args["month_to"] = lo, hi
+    run = [months[0]]
+    while run[-1] < months[-1]:
+        run.append(_next_month(run[-1]))
+    if run == months:
+        del filters["month"]
+    else:
+        filters["month"] = months
+
+
 def run_tool(arguments: str | dict[str, Any] | None) -> QueryResult:
     args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
     if not isinstance(args, dict):
@@ -310,13 +368,7 @@ def run_tool(arguments: str | dict[str, Any] | None) -> QueryResult:
     if unknown:
         raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
     filters = dict(args.get("filters") or {})
-    month = filters.get("month")
-    if isinstance(month, list) and len(month) == 1:
-        month = month[0]
-    if isinstance(month, str) and not args.get("month_from") and not args.get("month_to"):
-        # Месяц фильтром → период: тогда паспорт и оговорки считаются за этот месяц, а не за всю выгрузку.
-        del filters["month"]
-        args["month_from"] = args["month_to"] = month
+    months_to_period(filters, args)
     return query(
         "revenue",
         filters=filters or None,
@@ -363,6 +415,10 @@ def answer_issues(
     if gap:
         prompts.append(RETRY_GAP.format(note=gap))
         issues.append("не сказано о пропуске в данных с датами")
+    unlabelled = estimate_unlabelled(text, payloads)
+    if unlabelled:
+        prompts.append(RETRY_ESTIMATE.format(num=unlabelled[0], formula=unlabelled[1]))
+        issues.append("оценка названа как факт")
     claim = UNPROVEN_CLAIM.search(text)
     if claim:
         prompts.append(RETRY_CLAIM.format(claim=claim.group(0)))

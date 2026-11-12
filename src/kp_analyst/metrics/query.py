@@ -74,6 +74,7 @@ class Passport:
     source: dict[str, Any]
     caveats: list[str] = field(default_factory=list)
     returns: dict[str, Any] = field(default_factory=dict)
+    estimates: list[dict[str, Any]] = field(default_factory=list)  # оценки, не факт (I-03: пропуски в данных)
 
 
 @dataclass
@@ -203,10 +204,12 @@ def query(
             rows = [*rows, other]
         for r in rows:
             r["revenue"] = round(float(r["revenue"] or 0.0), 2)
+        if by == ["month"]:
+            _per_day(conn, where_sql, params, rows)
 
         cov_min, cov_max = conn.execute("SELECT MIN(month), MAX(month) FROM sales").fetchone()
         meta = dict(conn.execute("SELECT key, value FROM build_meta").fetchall())
-        caveats = _gap_notes(conn, flt_where, flt_params, month_from, month_to)
+        caveats, estimates = _gap_notes(conn, flt_where, flt_params, month_from, month_to)
         caveats += _caveats(conn, where_sql, params, month_from, month_to, cov_min, cov_max, total, flt)
         returns = _returns(conn, flt, month_from, month_to)
     finally:
@@ -238,6 +241,7 @@ def query(
         },
         caveats=caveats,
         returns=returns,
+        estimates=estimates,
     )
     if returns["unmatched_count"] and returns["filtered"]:
         rub = f"{returns['unmatched_amount']:,.0f}".replace(",", " ")
@@ -391,8 +395,12 @@ def _scale_notes(conn: sqlite3.Connection, where_sql: str, params: list[Any]) ->
 
 def _gap_notes(
     conn: sqlite3.Connection, flt_where: list[str], flt_params: list[Any], month_from: str | None, month_to: str | None
-) -> list[str]:
-    """Пропуски в данных в периоде среза (I-03, D-35): только по складам, с которых срез продаёт."""
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Пропуски в данных в периоде среза (I-03, D-35) и оценка недостающего (D-36).
+
+    Только по складам, с которых срез продаёт. Оценка — код, не модель: выручка среза с этого склада за месяц /
+    рабочих дней склада с данными в этом месяце × пропущенных рабочих дней. Это оценка, не факт.
+    """
     where, params = ["class = 'data_gap'"], []
     if month_from:
         where.append("period >= ?")
@@ -400,17 +408,22 @@ def _gap_notes(
     if month_to:
         where.append("period <= ?")
         params.append(month_to)
-    gaps = conn.execute(
-        f"SELECT DISTINCT warehouse, value, note FROM dq_findings WHERE {' AND '.join(where)} "
-        "ORDER BY value, warehouse",
+    found = conn.execute(
+        f"SELECT warehouse, value, period, CAST(note AS INTEGER) FROM dq_findings WHERE {' AND '.join(where)} "
+        "ORDER BY value, warehouse, period",
         params,
     ).fetchall()
-    notes = []
-    for wh, span, days in gaps:
+    flt_sql = " AND ".join(["1 = 1", *flt_where])
+    by_gap: dict[tuple[str, str], list[tuple[str, int]]] = {}
+    for wh, span, month, days in found:
+        by_gap.setdefault((wh, span), []).append((month, int(days or 0)))
+    notes: list[str] = []
+    estimates: list[dict[str, Any]] = []
+    for (wh, span), months in by_gap.items():
         date_from, _, date_to = str(span).partition("..")
         if flt_where:
             near = conn.execute(
-                f"SELECT 1 FROM sales s WHERE {' AND '.join(flt_where)} AND s.warehouse = ? "
+                f"SELECT 1 FROM sales s WHERE {flt_sql} AND s.warehouse = ? "
                 "AND s.order_date BETWEEN date(?, ?) AND date(?, ?) LIMIT 1",
                 [
                     *flt_params,
@@ -423,12 +436,84 @@ def _gap_notes(
             ).fetchone()
             if not near:
                 continue
-        notes.append(
+        total_days = sum(d for _m, d in months)
+        text = (
             f"{GAP_PREFIX}: склад {wh} не выгрузил ни одной продажи {_from_to(date_from, date_to)} "
-            f"({days} рабочих дн. подряд). Продажи этих дней в итог не вошли — итог занижен, на сколько, "
-            "по данным не узнать."
+            f"({total_days} рабочих дн.). Продажи этих дней в итог не вошли — итог занижен."
         )
-    return notes
+        for month, missing_days in months:
+            est = _gap_estimate(conn, flt_sql, flt_params, wh, month, missing_days)
+            if est is None:
+                text += f" За {month} оценить нечем: у склада нет ни одного дня с данными в этом месяце."
+                continue
+            estimates.append(est)
+            text += (
+                f" Оценка, не факт: за {month} у склада в срезе {_rub(est['revenue_with_data'])} ₽ за "
+                f"{est['days_with_data']} рабочих дн. с данными = {_rub(est['per_day'])} ₽ в день; "
+                f"× {missing_days} пропущенных дн. ≈ {_rub(est['estimate_missing'])} ₽; "
+                f"месяц в срезе полностью ≈ {_rub(est['estimate_month_full'])} ₽."
+            )
+        notes.append(text)
+    return notes, estimates
+
+
+GAP_ESTIMATE_FORMULA = (
+    "выручка среза со склада за месяц / рабочих дней склада с данными в месяце × пропущенных рабочих дней; "
+    "месяц полностью = выручка среза за месяц + оценка пропуска"
+)
+
+
+def _gap_estimate(
+    conn: sqlite3.Connection, flt_sql: str, flt_params: list[Any], wh: str, month: str, missing_days: int
+) -> dict[str, Any] | None:
+    worked = conn.execute(
+        "SELECT COUNT(DISTINCT order_date) FROM sales WHERE warehouse = ? AND month = ?", (wh, month)
+    ).fetchone()[0]
+    if not worked:
+        return None
+    rev_wh, rev_all = conn.execute(
+        f"SELECT COALESCE(SUM(CASE WHEN s.warehouse = ? THEN s.amount END), 0), COALESCE(SUM(s.amount), 0) "
+        f"FROM sales s WHERE {flt_sql} AND s.in_revenue = 1 AND s.month = ?",
+        [wh, *flt_params, month],
+    ).fetchone()
+    per_day = float(rev_wh) / worked
+    missing = per_day * missing_days
+    return {
+        "kind": "gap_estimate",
+        "label": "оценка, не факт",
+        "formula": GAP_ESTIMATE_FORMULA,
+        "warehouse": wh,
+        "month": month,
+        "revenue_with_data": round(float(rev_wh), 2),
+        "days_with_data": int(worked),
+        "per_day": round(per_day, 2),
+        "missing_days": missing_days,
+        "estimate_missing": round(missing, 2),
+        "month_total_with_data": round(float(rev_all), 2),
+        "estimate_month_full": round(float(rev_all) + missing, 2),
+    }
+
+
+def _rub(v: float) -> str:
+    return f"{v:,.0f}".replace(",", " ")
+
+
+def _per_day(conn: sqlite3.Connection, where_sql: str, params: list[Any], rows: list[dict[str, Any]]) -> None:
+    """Строки «по месяцам»: дней с продажами в срезе, выручка в день и её изменение к прошлому месяцу (%)."""
+    days = dict(
+        conn.execute(f"SELECT s.month, COUNT(DISTINCT s.order_date) FROM sales s WHERE {where_sql} GROUP BY 1", params)
+    )
+    prev: float | None = None
+    for r in rows:
+        n = days.get(r.get("month"))
+        if not n:
+            prev = None
+            continue
+        r["days_with_data"] = int(n)
+        r["per_day"] = round(r["revenue"] / n, 2)
+        if prev:
+            r["per_day_change_pct"] = round((r["per_day"] / prev - 1) * 100, 1)
+        prev = r["per_day"]
 
 
 def _from_to(date_from: str, date_to: str) -> str:

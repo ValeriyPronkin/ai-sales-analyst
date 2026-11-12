@@ -123,6 +123,44 @@ def test_month_filter_becomes_period(tmp_path: Path, clean_db: Path) -> None:
     assert p["period"] == {"month_from": "2025-02", "month_to": "2025-02"} and p["total"] == 500
 
 
+@pytest.mark.parametrize(
+    ("args", "period", "month_filter", "line"),
+    [
+        # «август против июля»: подряд идущие месяцы — период, а не фильтр (D-36, кадр на видео)
+        (
+            {"filters": {"month": ["2025-08", "2025-07"]}, "by": ["month"]},
+            ("2025-07", "2025-08"),
+            None,
+            "Понял как: все регионы, июль — август 2025, выручка по месяцам",
+        ),
+        (
+            {"filters": {"month": ["2024-12", "2025-01"]}},
+            ("2024-12", "2025-01"),
+            None,
+            "Понял как: все регионы, декабрь 2024 — январь 2025, выручка",
+        ),
+        # с разрывом — фильтр остаётся, период сужается до крайних месяцев
+        (
+            {"filters": {"month": ["2025-01", "2025-03"]}, "by": ["month"]},
+            ("2025-01", "2025-03"),
+            ["2025-01", "2025-03"],
+            "Понял как: все регионы, январь 2025 и март 2025, выручка по месяцам",
+        ),
+    ],
+)
+def test_months_go_to_period_not_filter(
+    args: dict[str, Any], period: tuple[str, str], month_filter: list[str] | None, line: str
+) -> None:
+    from kp_analyst.agent.loop import months_to_period, understood_text
+
+    filters, rest = dict(args["filters"]), {k: v for k, v in args.items() if k != "filters"}
+    months_to_period(filters, rest)
+    assert (rest["month_from"], rest["month_to"]) == period
+    assert filters.get("month") == month_filter
+    u = {"filters": filters, "month_from": period[0], "month_to": period[1], "by": rest.get("by", [])}
+    assert understood_text(u) == line
+
+
 def test_shares_come_from_tool(tmp_path: Path, clean_db: Path) -> None:
     agent, mock = make_agent(
         tmp_path, clean_db, scripted(tool_call({"by": ["region"]}), text("Альфа — 65 % выручки, Бета — 35 %."))

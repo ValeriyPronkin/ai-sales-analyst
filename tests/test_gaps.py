@@ -151,3 +151,56 @@ def test_agent_must_mention_gap_with_dates(tmp_path: Path, monkeypatch: pytest.M
     agent, _ = make_agent(tmp_path, db, scripted(tool_call(args), text(good)))
     r = agent.ask("Выручка склада WC?")
     assert r.status == "ok", (r.issues, r.unverified)
+
+
+def test_gap_estimate_is_computed_by_code(tmp_path: Path) -> None:
+    """Оценка пропуска (D-36): средняя за рабочий день склада с данными × пропущенные дни; помечена «оценка»."""
+    src = tmp_path / "src.db"
+    make_export(src, 9)
+    drop_days(src, ["WB"], [day(i) for i in range(5, 9)])  # 4 дня марта
+    db = tmp_path / "clean.db"
+    build([src], db, DICTS)
+    month = day(5)[:7]
+    r = query(month_from=month, month_to=month, db=db)
+    (est,) = r.passport.estimates
+    conn = sqlite3.connect(src)
+    rev_wb, days_wb = conn.execute(
+        "SELECT SUM(amount), COUNT(DISTINCT order_date) FROM sales_lines WHERE warehouse = 'WB' AND order_date LIKE ?",
+        (f"{month}%",),
+    ).fetchone()
+    conn.close()
+    assert est["label"] == "оценка, не факт" and est["formula"]
+    assert (est["warehouse"], est["missing_days"], est["days_with_data"]) == ("WB", 4, days_wb)
+    assert est["estimate_missing"] == pytest.approx(rev_wb / days_wb * 4, abs=0.01)
+    assert est["estimate_month_full"] == pytest.approx(r.total + est["estimate_missing"], abs=0.01)
+    (note,) = [c for c in r.passport.caveats if c.startswith("Пропуск")]
+    assert "Оценка, не факт" in note
+    # в срезе по другому складу оценки нет
+    assert query(filters={"warehouse": "WA"}, month_from=month, month_to=month, db=db).passport.estimates == []
+
+
+def test_estimate_must_be_called_estimate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Число-оценку модель берёт из инструмента и называет оценкой; как факт — повтор, затем unverified."""
+    from test_agent import make_agent, scripted, text, tool_call
+
+    src = tmp_path / "src.db"
+    make_export(src, 10)
+    drop_days(src, ["WC"], [day(i) for i in range(3, 9)])
+    db = tmp_path / "clean.db"
+    build([src], db, DICTS)
+    monkeypatch.setenv("KP_CLEAN_DB", str(db))
+    month = day(3)[:7]
+    args = {"month_from": month, "month_to": month}
+    (est,) = query(month_from=month, month_to=month, db=db).passport.estimates
+    full = f"{est['estimate_month_full']:,.0f}".replace(",", " ")
+    a, b = START + dt.timedelta(days=3), START + dt.timedelta(days=8)
+    gap = f"Склад WC не выгрузил продажи с {a.day} по {b.day} марта."
+
+    agent, mock = make_agent(tmp_path, db, scripted(tool_call(args), text(f"{gap} Полный месяц — {full} ₽.")))
+    r = agent.ask("Выручка за март 2025?")
+    assert r.status == "unverified" and r.issues == ["оценка названа как факт"]
+    assert "оценка инструмента" in json.dumps(mock.calls[-1], ensure_ascii=False)
+
+    agent, _ = make_agent(tmp_path, db, scripted(tool_call(args), text(f"{gap} Полный месяц по оценке ≈ {full} ₽.")))
+    r = agent.ask("Выручка за март 2025?")
+    assert r.status == "ok", (r.issues, r.unverified)

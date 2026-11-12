@@ -91,3 +91,19 @@ def test_gap_found_on_real_export(tmp_path: Path) -> None:
     assert any(c.startswith("Пропуск в данных") and "04.08–09.08.2025" in c for c in ufa.passport.caveats)
     ufa_sep = query(filters={"region": "Уфа"}, month_from="2025-09", month_to="2025-09", db=out)
     assert not any(c.startswith("Пропуск") for c in ufa_sep.passport.caveats)
+
+
+def test_gap_estimate_matches_o13(tmp_path: Path) -> None:
+    """O-13: август 148,8 тыс./день (20 дней) против июля 132,5 тыс./день (27 дней), +12 %; полный август ≈3,87 млн."""
+    from kp_analyst.metrics import query
+
+    out = tmp_path / "clean.db"
+    build([DEFAULT_SOURCE], out, load_dictionaries())
+    r = query(filters={"region": "Уфа"}, month_from="2025-07", month_to="2025-08", by=["month"], db=out)
+    jul, aug = r.rows
+    assert (jul["days_with_data"], aug["days_with_data"]) == (27, 20)
+    assert jul["per_day"] == pytest.approx(132_500, abs=50) and aug["per_day"] == pytest.approx(148_800, abs=50)
+    assert aug["per_day_change_pct"] == pytest.approx(12, abs=0.5)
+    (est,) = r.passport.estimates
+    assert est["month"] == "2025-08" and est["missing_days"] == 6
+    assert est["estimate_month_full"] == pytest.approx(3_870_000, abs=5_000)

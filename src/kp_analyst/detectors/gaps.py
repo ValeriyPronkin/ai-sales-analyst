@@ -29,6 +29,7 @@ class GapEvent:
     date_from: str  # ISO, первый пропущенный рабочий день
     date_to: str  # ISO, последний пропущенный рабочий день
     days: int  # сколько рабочих дней склада пропущено
+    dates: tuple[str, ...] = ()  # сами пропущенные рабочие дни (ISO)
 
 
 def _parse(value: Any) -> dt.date | None:
@@ -64,7 +65,11 @@ def find_gaps(lines: Iterable[dict[str, Any]]) -> list[GapEvent]:
                 run.append(d)
             elif d > hi or (d.weekday() in workdays and not holiday):
                 if len(run) >= MIN_DAYS:
-                    events.append(GapEvent(wh, run[0].isoformat(), run[-1].isoformat(), len(run)))
+                    events.append(
+                        GapEvent(
+                            wh, run[0].isoformat(), run[-1].isoformat(), len(run), tuple(x.isoformat() for x in run)
+                        )
+                    )
                 run = []
             d += dt.timedelta(days=1)
     return events

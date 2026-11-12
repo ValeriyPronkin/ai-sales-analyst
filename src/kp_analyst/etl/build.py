@@ -13,7 +13,7 @@
 - масштаб цены (I-02, D-34): дни склада с ценой ×10^k к прайсу — устойчивые исправляются (`scale_fixed`),
   неустойчивые помечаются (`scale_suspect`); у строки — `scale_note`.
 - пропуски (I-03, D-35): рабочие дни склада без строк — `data_gap` на каждый задетый месяц; value — весь
-  пропуск `ГГГГ-ММ-ДД..ГГГГ-ММ-ДД`, note — число рабочих дней; строк и суммы нет (ничего не исправляется).
+  пропуск `ГГГГ-ММ-ДД..ГГГГ-ММ-ДД`, note — пропущенных рабочих дней в этом месяце; строк и суммы нет.
 """
 
 from __future__ import annotations
@@ -327,7 +327,7 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                 value=f"{gap.date_from}..{gap.date_to}",
                 period=month,
                 warehouse=gap.warehouse,
-                note=str(gap.days),
+                note=str(sum(1 for d in gap.dates if d.startswith(month))),
             )
 
     sales_rows = []
