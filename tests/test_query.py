@@ -21,7 +21,7 @@ def test_revenue_total_and_passport(clean_db: Path) -> None:
 
 def test_by_client_uses_pseudonyms_and_limit(clean_db: Path) -> None:
     r = query(by=["client"], db=clean_db, limit=1)
-    assert r.rows[0] == {"client": "client#1", "revenue": 1300.0, "lines": 2}
+    assert r.rows[0] == {"client": "client#1", "revenue": 1300.0, "lines": 2, "clients": 1}
     assert r.rows[1]["client"] == "прочие" and r.rows[1]["groups_merged"] == 1
     assert r.total == 2000
 
@@ -31,9 +31,9 @@ def test_passport_sql_reproduces_number(clean_db: Path) -> None:
 
     r = query(filters={"region": "Альфа"}, db=clean_db)
     conn = sqlite3.connect(clean_db)
-    revenue, lines = conn.execute(r.passport.sql, r.passport.params).fetchone()
+    revenue, lines, clients = conn.execute(r.passport.sql, r.passport.params).fetchone()
     conn.close()
-    assert (revenue, lines) == (r.total, r.lines) == (1300, 2)
+    assert (revenue, lines, clients) == (r.total, r.lines, r.clients) == (1300, 2, 1)
 
 
 def test_three_outcomes(clean_db: Path) -> None:

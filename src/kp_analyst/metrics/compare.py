@@ -13,23 +13,29 @@ from typing import Any
 
 from kp_analyst.metrics.query import (
     DIMENSIONS,
+    MANAGER_DIMS,
     MAX_LIMIT,
     OTHER_GROUP,
+    Cohort,
     QueryError,
     QueryResult,
     _check_month,
     _connect,
     _normalize_filters,
     clean_db_path,
+    manager_info,
+    months_in,
     query,
     slice_where,
 )
 
 FORMULA = (
     "Изменение = выручка периода B − выручка периода A по тем же правилам выручки и тому же срезу. "
-    "Падение = сумма изменений групп, которые упали; рост = сумма изменений групп, которые выросли; изменение = "
-    "рост + падение. Доля группы (share_pct) — её часть во всём падении (если упала) или во всём росте (если "
-    "выросла). «Ушёл» — была выручка в A, нет в B; «новый» — наоборот."
+    "Изменения групп, падение (сумма упавших), рост (сумма выросших) и доли — в среднем за месяц периода; "
+    "разница итогов (change) — только если периоды одной длины. Доля группы (share_pct) — её часть во всём "
+    "падении (если упала) или во всём росте (если выросла). «Ушёл» — была выручка в A, нет в B; «новый» — "
+    "наоборот. *_per_month — в среднем за месяц периода. С когортой — только клиенты, покупавшие в срезе "
+    "когорты за её период; их выручка считается по всем менеджерам и складам."
 )
 
 
@@ -39,13 +45,16 @@ class CompareResult:
     by: str
     a: QueryResult
     b: QueryResult
-    change: float
+    change: float | None  # разница итогов — только для периодов одной длины, иначе см. per_month
     change_pct: float | None
     rows: list[dict[str, Any]]
     lost: dict[str, Any]
     new: dict[str, Any]
-    decline: float  # сумма изменений упавших групп (≤ 0)
-    growth: float  # сумма изменений выросших групп (≥ 0)
+    months_a: int
+    months_b: int
+    per_month: dict[str, Any]  # a, b, change, change_pct — в среднем за месяц
+    decline: float  # сумма изменений упавших групп в среднем за месяц (≤ 0)
+    growth: float  # сумма изменений выросших групп в среднем за месяц (≥ 0)
     passport: dict[str, Any] = field(default_factory=dict)
 
 
@@ -71,6 +80,7 @@ def compare(
     filters: dict[str, Any] | None = None,
     limit: int = 10,
     db: Path | None = None,
+    cohort: dict[str, Any] | None = None,
 ) -> CompareResult:
     if by not in DIMENSIONS or by == "month":
         raise QueryError(f"сравнение по: {', '.join(d for d in DIMENSIONS if d != 'month')}")
@@ -78,13 +88,21 @@ def compare(
     b_from, b_to = _period(b_from, b_to)
     limit = max(1, min(int(limit), MAX_LIMIT))
     db = db or clean_db_path()
-    a = query(filters=filters, month_from=a_from, month_to=a_to, db=db)
-    b = query(filters=filters, month_from=b_from, month_to=b_to, db=db)
+    if cohort and not (cohort.get("month_from") or cohort.get("month_to")):
+        cohort = {**cohort, "month_from": a_from, "month_to": a_to}  # по умолчанию когорта — из периода A
+    coh = Cohort.parse(cohort)
+    a = query(filters=filters, month_from=a_from, month_to=a_to, db=db, cohort=coh)
+    b = query(filters=filters, month_from=b_from, month_to=b_to, db=db, cohort=coh)
+    cov_from, cov_to = a.passport.data_coverage["month_from"], a.passport.data_coverage["month_to"]
+    # месяцы периода внутри данных: «с июня по сей день» не делится на месяцы, которых в выгрузке нет
+    ma = months_in(max(a_from, cov_from or a_from), min(a_to, cov_to or a_to))
+    mb = months_in(max(b_from, cov_from or b_from), min(b_to, cov_to or b_to))
+    ma, mb = max(ma, 1), max(mb, 1)
 
     flt = _normalize_filters(filters)
     conn = _connect(db)
     try:
-        sl = slice_where(conn, flt, None, None)
+        sl = slice_where(conn, flt, None, None, coh)
         expr = DIMENSIONS[by]
         sql = (
             f"SELECT {expr} AS {by}, "
@@ -95,13 +113,19 @@ def compare(
         )
         params = [a_from, a_to, b_from, b_to, *sl.params, a_from, a_to, b_from, b_to]
         groups = conn.execute(sql, params).fetchall()
+        managers = manager_info(conn, {str(g[0]) for g in groups} if by in MANAGER_DIMS else set())
+        for res in (a, b):
+            managers.update(res.passport.managers)
     except sqlite3.Error as exc:  # pragma: no cover — SQL собран из констант
         raise QueryError(str(exc)) from exc
     finally:
         conn.close()
 
+    same = ma == mb  # периоды одной длины: итоги сравнимы напрямую
     change = b.total - a.total
-    diffs = [(key, float(va), float(vb), float(vb) - float(va)) for key, va, vb in groups]
+    # Падение, рост, доли, сортировка — по изменению в среднем за месяц: при разной длине периодов итоги
+    # несравнимы (5 месяцев «больше» 3), при одинаковой — те же пропорции, что и по итогам.
+    diffs = [(key, float(va), float(vb), float(vb) / mb - float(va) / ma) for key, va, vb in groups]
     decline = sum(d for *_x, d in diffs if d < 0)
     growth = sum(d for *_x, d in diffs if d > 0)
 
@@ -111,41 +135,44 @@ def compare(
 
     rows: list[dict[str, Any]] = []
     for key, va, vb, d in diffs:
-        rows.append(
-            {
-                by: key,
-                "a": round(va, 2),
-                "b": round(vb, 2),
-                "change": round(d, 2),
-                "change_pct": _pct(vb, va),
-                "share_pct": share(d),
-                "status": "ушёл" if va and not vb else ("новый" if vb and not va else ""),
-            }
-        )
-    rows.sort(key=lambda r: abs(r["change"]), reverse=True)
+        row: dict[str, Any] = {by: key, "a": round(va, 2), "b": round(vb, 2)}
+        if same:
+            row["change"] = round(vb - va, 2)
+        row |= {
+            "a_per_month": round(va / ma, 2),
+            "b_per_month": round(vb / mb, 2),
+            "change_per_month": round(d, 2),
+            "change_pct": _pct(vb / mb, va / ma),
+            "share_pct": share(d),
+            "status": "ушёл" if va and not vb else ("новый" if vb and not va else ""),
+        }
+        rows.append(row)
+    rows.sort(key=lambda r: abs(r["change_per_month"]), reverse=True)
     lost = [r for r in rows if r["status"] == "ушёл"]
     new = [r for r in rows if r["status"] == "новый"]
     shown = rows[:limit]
     if len(rows) > limit:
         rest = rows[limit:]
-        d_rest = sum(r["change"] for r in rest)
-        shown.append(
-            {
-                by: OTHER_GROUP,
-                "a": round(sum(r["a"] for r in rest), 2),
-                "b": round(sum(r["b"] for r in rest), 2),
-                "change": round(d_rest, 2),
-                "decline_part": round(sum(r["change"] for r in rest if r["change"] < 0), 2),
-                "growth_part": round(sum(r["change"] for r in rest if r["change"] > 0), 2),
-                "groups_merged": len(rest),
-            }
-        )
+        other: dict[str, Any] = {
+            by: OTHER_GROUP,
+            "a": round(sum(r["a"] for r in rest), 2),
+            "b": round(sum(r["b"] for r in rest), 2),
+        }
+        if same:
+            other["change"] = round(sum(r["change"] for r in rest), 2)
+        other |= {
+            "change_per_month": round(sum(r["change_per_month"] for r in rest), 2),
+            "decline_part_per_month": round(sum(r["change_per_month"] for r in rest if r["change_per_month"] < 0), 2),
+            "growth_part_per_month": round(sum(r["change_per_month"] for r in rest if r["change_per_month"] > 0), 2),
+            "groups_merged": len(rest),
+        }
+        shown.append(other)
 
     missing = a.outcome == "no_entity"
     outcome = "no_entity" if missing else ("no_rows" if not a.lines and not b.lines else "ok")
     passport = {
         "outcome": outcome,
-        "total": round(change, 2),
+        "total": round(change if same else b.total / mb - a.total / ma, 2),
         "unit": "RUB",
         "by": [by],
         "metric": "revenue_change",
@@ -162,17 +189,40 @@ def compare(
         "caveats": [],  # оговорки — в паспортах периодов A и B
         "returns": {},
         "estimates": [],
+        "cohort": coh.as_dict() if coh else None,
+        "managers": managers,
+        # главная группа падения — «её/его» в следующем вопросе разговора (D-38)
+        "top_decline": next(
+            ({by: r[by], "share_pct": r["share_pct"]} for r in rows if r["change_per_month"] < 0), None
+        ),
     }
     return CompareResult(
         outcome=outcome,
         by=by,
         a=a,
         b=b,
-        change=round(change, 2),
-        change_pct=_pct(b.total, a.total),
+        change=round(change, 2) if same else None,
+        change_pct=_pct(b.total / mb, a.total / ma),
         rows=shown,
-        lost={"count": len(lost), "a": round(sum(r["a"] for r in lost), 2)},
-        new={"count": len(new), "b": round(sum(r["b"] for r in new), 2)},
+        lost={
+            "count": len(lost),
+            "of": sum(1 for r in rows if r["a"]),
+            "a": round(sum(r["a"] for r in lost), 2),
+            "a_per_month": round(sum(r["a"] for r in lost) / ma, 2),
+        },
+        new={
+            "count": len(new),
+            "b": round(sum(r["b"] for r in new), 2),
+            "b_per_month": round(sum(r["b"] for r in new) / mb, 2),
+        },
+        months_a=ma,
+        months_b=mb,
+        per_month={
+            "a": round(a.total / ma, 2),
+            "b": round(b.total / mb, 2),
+            "change": round(b.total / mb - a.total / ma, 2),
+            "change_pct": _pct(b.total / mb, a.total / ma),
+        },
         decline=round(decline, 2),
         growth=round(growth, 2),
         passport=passport,

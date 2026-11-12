@@ -25,13 +25,14 @@ from kp_analyst.agent.question import (
     looks_like_followup,
     missing_years,
     month_from_context,
+    season_hint,
 )
 from kp_analyst.config import Provider, load_config
 from kp_analyst.detectors.gaps import PREFIX as GAP_PREFIX
 from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, MockProvider, RawDataError, Usage
 from kp_analyst.metrics.compare import CompareResult, compare
-from kp_analyst.metrics.query import DIMENSIONS, QueryError, QueryResult, query
+from kp_analyst.metrics.query import DIMENSIONS, FIRED_PREFIX, Cohort, QueryError, QueryResult, query
 
 MAX_STEPS = 6
 DEADLINE_S = 120.0  # D-23: жёсткий потолок на вопрос
@@ -40,6 +41,19 @@ COMPARE_TOOL = "compare_revenue"
 
 _DIM_LIST = list(DIMENSIONS)
 _FILTER_VALUE = {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
+_COHORT: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Когорта клиентов: только те, кто покупал в срезе filters за период month_from..month_to (например, "
+        "клиенты менеджера весной); дальше их выручка считается по всем менеджерам — видно, кто ушёл, а кто перешёл."
+    ),
+    "properties": {
+        "filters": {"type": "object", "properties": {d: _FILTER_VALUE for d in _DIM_LIST if d != "month"}},
+        "month_from": {"type": "string"},
+        "month_to": {"type": "string"},
+    },
+    "required": ["filters"],
+}
 TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -67,6 +81,7 @@ TOOLS: list[dict[str, Any]] = [
                     "month_from": {"type": "string", "description": "Первый месяц, ГГГГ-ММ, включительно."},
                     "month_to": {"type": "string", "description": "Последний месяц, ГГГГ-ММ, включительно."},
                     "limit": {"type": "integer", "description": "Сколько групп показать (до 50), хвост — «прочие»."},
+                    "cohort": _COHORT,
                 },
                 "additionalProperties": False,
             },
@@ -102,6 +117,7 @@ TOOLS: list[dict[str, Any]] = [
                         "additionalProperties": False,
                     },
                     "limit": {"type": "integer", "description": "Сколько групп показать (до 50), хвост — «прочие»."},
+                    "cohort": _COHORT,
                 },
                 "required": ["by", "a_from", "a_to", "b_from", "b_to"],
                 "additionalProperties": False,
@@ -122,18 +138,30 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 период данных нет: скажи об этом и укажи период, за который данные есть (data_coverage).
 3. Если в caveats есть оговорки, которые меняют вывод, — перескажи их одной фразой с суммой, как есть. \
 Не пиши, что оговорка «не влияет» на итог: по данным это не проверить.
-4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…).
+4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…). Род менеджера не известен — \
+строй фразы без рода: «manager#M1 — увольнение 2026-05-29», «у manager#M1 выручка 0», а не «уволен/уволена».
 5. Сейчас умеешь считать только выручку. Если вопрос о другом (маржа, остатки, план) — скажи прямо, что \
 этих данных пока нет, и предложи, что можешь посчитать по выручке. Ничего не выдумывай.
 6. Месяцы — в формате ГГГГ-ММ. Если месяц в вопросе без года, возьми последний такой месяц в данных и назови допущение.
-7. Возвраты (поле returns) не вычтены из выручки: назови их сумму за тот же период и срез одной строкой.
+7. Возвраты (поле returns, returns_a/returns_b) не вычтены из выручки: если поле есть, назови их сумму за тот же \
+период и срез одной строкой; если поля нет — о возвратах не пиши.
 8. Первая строка ответа — «Понял как: <город или срез>, <период>, <показатель>». Если по вопросу нельзя понять, \
 что считать, — переспроси, не гадай.
 9. Если дан контекст прошлого вопроса, а новый вопрос — уточнение («а по Казани?», «а в марте?»), меняй только \
 то, что названо в уточнении; остальное (город, период, показатель) бери из контекста.
-10. «Почему упало/выросло», «кто ушёл», «за счёт кого» — сначала compare_revenue по клиентам или менеджерам, \
+10. «Почему упало/выросло», «кто ушёл», «за счёт кого» — сначала compare_revenue по менеджерам или клиентам, \
 затем, если нужно, ещё раз по другому измерению. Сначала проверь оговорки: если изменение объясняется сбоем \
 данных (пропуск, масштаб), скажи об этом первым.
+11. «С <месяца>» без конца — с этого месяца до конца данных; сравнивай с таким же числом месяцев перед ним. \
+Если периоды разной длины — сравнивай только в среднем за месяц (per_month, *_per_month), не итоги.
+12. Менеджеры: managers — даты приёма и увольнения (fire_date) и сколько клиентов за ним записано в CRM \
+(crm_clients). Если менеджер уволен — назови дату. manager — кто провёл продажу, crm_manager — за кем клиент \
+записан в CRM сейчас. «На кого записаны» про клиентов из контекста — query с той же cohort и by=["crm_manager"]; \
+сколько всего клиентов за менеджером в CRM — managers.crm_clients.
+13. «Её/его клиенты» про менеджера — cohort: {{filters: {{manager: …}}, month_from, month_to}} — те, кто покупал \
+через него в периоде; «ушли» — нет покупок у когорты в следующем периоде. Если в контексте есть cohort — \
+продолжай с ней (те же cohort и периоды) во всех вызовах, пока вопрос явно не меняет срез: «из ушедших», «они», \
+«их» — это клиенты когорты. Если cohort нет, «её/его» относится к focus из контекста.
 
 Регионы в данных: {regions}. Данные покрывают месяцы {coverage}."""
 
@@ -159,7 +187,10 @@ RETRY_GAP = (
 )
 # Оговорки, которые нельзя опустить: число исправлено детектором, может быть завышено (I-02, D-34)
 # или занижено пропуском в данных (I-03, D-35)
-MUST_MENTION = ("Исправлен масштаб", "Подозрение на масштаб", GAP_PREFIX)
+MUST_MENTION = ("Исправлен масштаб", "Подозрение на масштаб", GAP_PREFIX, FIRED_PREFIX)
+RETRY_FIRED = (
+    "В оговорках: «{note}». Скажи об этом в ответе прямо: клиенты числятся за уволенным менеджером, их не передали."
+)
 GAP_WORDS = re.compile(r"пропуск|не\s+выгру[зж]|нет\s+данных|нет\s+продаж|данных\s+нет", re.IGNORECASE)
 GAP_DATES = re.compile(r"(\d{2})\.(\d{2})–(\d{2})\.(\d{2})\.\d{4}")
 
@@ -238,8 +269,15 @@ def tool_payload(result: QueryResult) -> dict[str, Any]:
         "period": p.period,
         "data_coverage": p.data_coverage,
         "caveats": p.caveats,
-        "returns": {k: p.returns[k] for k in ("amount", "count", "basis", "note") if k in p.returns},
+        **(
+            {"returns": {k: p.returns[k] for k in ("amount", "count", "basis", "note") if k in p.returns}}
+            if p.returns.get("amount") is not None
+            else {}  # для когорты возвраты не считаются (D-38) — поля нет, чтобы модель не писала «не заполнены»
+        ),
         "estimates": p.estimates,
+        "clients": result.clients,
+        "cohort": p.cohort,
+        "managers": p.managers,
     }
 
 
@@ -255,7 +293,7 @@ def human_passport(result: QueryResult) -> dict[str, Any]:
 
 # --- контекст разговора (D-32): только метрика, фильтры, период, группировка ------------------------
 
-CONTEXT_KEYS = {"metric", "filters", "month_from", "month_to", "by", "compare"}
+CONTEXT_KEYS = {"metric", "filters", "month_from", "month_to", "by", "compare", "cohort", "focus"}
 COMPARE_KEYS = ("a_from", "a_to", "b_from", "b_to")
 _MAX_CONTEXT_VALUES = 10
 _MAX_CONTEXT_VALUE_LEN = 80
@@ -303,6 +341,20 @@ def clean_context(ctx: dict[str, Any] | None) -> dict[str, Any] | None:
         if not isinstance(cmp, dict) or set(cmp) != set(COMPARE_KEYS) or not all(_month_ok(cmp[k]) for k in cmp):
             raise ContextError("сравнение в контексте: a_from, a_to, b_from, b_to — ГГГГ-ММ")
         out["compare"] = {k: cmp[k] for k in COMPARE_KEYS}
+    coh = ctx.get("cohort")
+    if coh is not None:
+        try:
+            out["cohort"] = Cohort.parse(coh).as_dict()  # type: ignore[union-attr]
+        except (QueryError, AttributeError) as exc:
+            raise ContextError(f"когорта в контексте не принята: {exc}") from exc
+    focus = ctx.get("focus")
+    if focus is not None:
+        ok = isinstance(focus, dict) and len(focus) <= 2 and all(k in DIMENSIONS or k == "share_pct" for k in focus)
+        if not ok or not all(
+            isinstance(v, str | int | float) and len(str(v)) <= _MAX_CONTEXT_VALUE_LEN for v in focus.values()
+        ):
+            raise ContextError("focus контекста не принят")
+        out["focus"] = dict(focus)
     return out
 
 
@@ -322,6 +374,10 @@ def understood_from(passport: dict[str, Any]) -> dict[str, Any]:
                 "b_from": periods["b"]["month_from"],
                 "b_to": periods["b"]["month_to"],
             },
+            **({"cohort": passport["cohort"]} if passport.get("cohort") else {}),
+            **(
+                {"focus": passport["top_decline"]} if passport.get("top_decline") and not passport.get("cohort") else {}
+            ),
         }
     return {
         "metric": passport.get("metric", "revenue"),
@@ -329,6 +385,7 @@ def understood_from(passport: dict[str, Any]) -> dict[str, Any]:
         "month_from": p.get("month_from"),
         "month_to": p.get("month_to"),
         "by": passport.get("by") or [],
+        **({"cohort": passport["cohort"]} if passport.get("cohort") else {}),
     }
 
 
@@ -342,8 +399,15 @@ _BY_TEXT = {
     "warehouse": "складам",
     "client": "клиентам",
     "manager": "менеджерам",
+    "crm_manager": "менеджерам в CRM",
 }
-_FILTER_TEXT = {"warehouse": "склад", "client": "клиент", "manager": "менеджер", "month": "месяц"}
+_FILTER_TEXT = {
+    "warehouse": "склад",
+    "client": "клиент",
+    "manager": "менеджер",
+    "crm_manager": "менеджер в CRM",
+    "month": "месяц",
+}
 
 
 def _range_text(mf: str, mt: str) -> str:
@@ -359,6 +423,14 @@ def understood_text(u: dict[str, Any]) -> str:
     f = u.get("filters") or {}
     parts = [", ".join(f["region"]) if f.get("region") else "все регионы"]
     parts += [f"{_FILTER_TEXT.get(d, d)} {', '.join(v)}" for d, v in f.items() if d not in ("region", "month")]
+    coh = u.get("cohort")
+    if coh:
+        when = _range_text(coh["month_from"], coh["month_to"])
+        if set(coh["filters"]) == {"manager"}:
+            parts.append(f"клиенты {', '.join(coh['filters']['manager'])} (покупали в {when})")
+        else:
+            who = ", ".join(f"{_FILTER_TEXT.get(d, d)} {', '.join(v)}" for d, v in coh["filters"].items())
+            parts.append(f"клиенты среза «{who}» (покупали в {when})")
     mf, mt = u.get("month_from"), u.get("month_to")
     cmp = u.get("compare")
     if cmp:
@@ -398,7 +470,9 @@ def _primary(passports: list[dict[str, Any]], assumption: MonthAssumption | None
                 return p
     compared = [p for p in passports if p.get("periods") and p.get("outcome") == "ok"]
     if compared:
-        return compared[-1]  # сравнение — главный расчёт ответа; итоги периодов — его части
+        # сравнение — главный расчёт ответа; из нескольких — то, где падение сосредоточено сильнее всего:
+        # оно и есть «главная причина», к ней относится «её/его» в следующем вопросе (D-38)
+        return max(compared, key=lambda p: (p.get("top_decline") or {}).get("share_pct") or 0)
     return next((p for p in passports if p.get("outcome") == "ok"), passports[0] if passports else None)
 
 
@@ -446,7 +520,7 @@ def run_compare(arguments: str | dict[str, Any] | None) -> CompareResult:
     args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
     if not isinstance(args, dict):
         raise QueryError("аргументы инструмента — объект")
-    unknown = set(args) - {"by", "a_from", "a_to", "b_from", "b_to", "filters", "limit"}
+    unknown = set(args) - {"by", "a_from", "a_to", "b_from", "b_to", "filters", "limit", "cohort"}
     if unknown:
         raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
     return compare(
@@ -457,6 +531,7 @@ def run_compare(arguments: str | dict[str, Any] | None) -> CompareResult:
         b_to=str(args.get("b_to") or ""),
         filters=args.get("filters") or None,
         limit=int(args.get("limit") or 10),
+        cohort=args.get("cohort") or None,
     )
 
 
@@ -473,6 +548,13 @@ def compare_payload(r: CompareResult) -> dict[str, Any]:
         "total_b": r.b.total,
         "change": r.change,
         "change_pct": r.change_pct,
+        "months_a": r.months_a,
+        "months_b": r.months_b,
+        "per_month": r.per_month,
+        "clients_a": r.a.clients,
+        "clients_b": r.b.clients,
+        "cohort": r.passport["cohort"],
+        "managers": r.passport["managers"],
         "decline": r.decline,
         "growth": r.growth,
         "rows": r.rows,
@@ -483,8 +565,14 @@ def compare_payload(r: CompareResult) -> dict[str, Any]:
         "data_coverage": r.passport["data_coverage"],
         "caveats": caveats,
         "estimates": [*r.a.passport.estimates, *r.b.passport.estimates],
-        "returns_a": {k: r.a.passport.returns.get(k) for k in ("amount", "count")},
-        "returns_b": {k: r.b.passport.returns.get(k) for k in ("amount", "count")},
+        **(
+            {
+                "returns_a": {k: r.a.passport.returns.get(k) for k in ("amount", "count")},
+                "returns_b": {k: r.b.passport.returns.get(k) for k in ("amount", "count")},
+            }
+            if r.a.passport.returns.get("amount") is not None
+            else {}
+        ),
     }
 
 
@@ -492,7 +580,7 @@ def run_tool(arguments: str | dict[str, Any] | None) -> QueryResult:
     args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
     if not isinstance(args, dict):
         raise QueryError("аргументы инструмента — объект")
-    unknown = set(args) - {"filters", "by", "month_from", "month_to", "limit"}
+    unknown = set(args) - {"filters", "by", "month_from", "month_to", "limit", "cohort"}
     if unknown:
         raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
     filters = dict(args.get("filters") or {})
@@ -504,6 +592,7 @@ def run_tool(arguments: str | dict[str, Any] | None) -> QueryResult:
         month_from=args.get("month_from") or None,
         month_to=args.get("month_to") or None,
         limit=int(args.get("limit") or 20),
+        cohort=args.get("cohort") or None,
     )
 
 
@@ -543,6 +632,10 @@ def answer_issues(
     if gap:
         prompts.append(RETRY_GAP.format(note=gap))
         issues.append("не сказано о пропуске в данных с датами")
+    fired = next((c for c in caveats if c.startswith(FIRED_PREFIX)), None)
+    if fired and not re.search(r"увол", text, re.IGNORECASE):
+        prompts.append(RETRY_FIRED.format(note=fired))
+        issues.append("не сказано, что клиенты числятся за уволенным менеджером")
     unlabelled = estimate_unlabelled(text, payloads)
     if unlabelled:
         prompts.append(RETRY_ESTIMATE.format(num=unlabelled[0], formula=unlabelled[1]))
@@ -584,6 +677,9 @@ class Agent:
         assumption = month_from_context(question, (ctx or {}).get("month_from"), cov_from, cov_to)
         if assumption:
             messages.append({"role": "system", "content": assumption.hint()})
+        season = None if assumption or (ctx or {}).get("compare") else season_hint(question, cov_from, cov_to)
+        if season:
+            messages.append({"role": "system", "content": season})
         payloads: list[dict[str, Any]] = []
         passports: list[dict[str, Any]] = []
         retried = False

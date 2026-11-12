@@ -107,3 +107,44 @@ def test_gap_estimate_matches_o13(tmp_path: Path) -> None:
     (est,) = r.passport.estimates
     assert est["month"] == "2025-08" and est["missing_days"] == 6
     assert est["estimate_month_full"] == pytest.approx(3_870_000, abs=5_000)
+
+
+def test_o08_numbers_by_code(tmp_path: Path) -> None:
+    """O-08 без модели: 6,05 → 4,32 млн в месяц, главная причина — уволенный менеджер; его клиенты: 41 ушёл,
+    ≈1,11 млн в месяц, крупнейший ушедший — «Сеть Уют-5» (≈260 тыс. в месяц); за ним в CRM — 61 клиент.
+
+    Тест не называет менеджера: он находит его как главную группу падения (D-11 — литералов в src нет).
+    """
+    from kp_analyst.metrics.compare import compare
+
+    out = tmp_path / "clean.db"
+    build([DEFAULT_SOURCE], out, load_dictionaries())
+    samara = {"region": "Самара"}
+    r = compare(
+        by="manager", filters=samara, a_from="2026-03", a_to="2026-05", b_from="2026-06", b_to="2026-10", db=out
+    )
+    assert r.per_month["a"] == pytest.approx(6_051_195, abs=1) and r.per_month["b"] == pytest.approx(4_322_008, abs=1)
+    top = r.passport["top_decline"]["manager"]
+    info = r.passport["managers"][top]
+    assert info["fire_date"] == "2026-05-29" and info["crm_clients"] == 61
+
+    coh = {"filters": {"manager": top}, "month_from": "2026-03", "month_to": "2026-05"}
+    lost = compare(
+        by="client",
+        filters=samara,
+        cohort=coh,
+        a_from="2026-03",
+        a_to="2026-05",
+        b_from="2026-07",
+        b_to="2026-10",
+        db=out,
+    )
+    assert lost.lost["count"] == pytest.approx(41, abs=3)
+    assert lost.lost["a_per_month"] == pytest.approx(1_113_415, rel=0.15)
+    first = next(row for row in lost.rows if row["status"] == "ушёл")
+    conn = sqlite3.connect(out)
+    name = conn.execute(
+        "SELECT client_name FROM clients WHERE client_id = ?", (int(first["client"].split("#")[1]),)
+    ).fetchone()[0]
+    conn.close()
+    assert "Сеть Уют-5" in name and first["a_per_month"] == pytest.approx(260_000, rel=0.05)

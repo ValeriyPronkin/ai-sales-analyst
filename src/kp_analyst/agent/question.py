@@ -141,3 +141,48 @@ def month_from_context(
     if same_year is None:
         return found
     return MonthAssumption(found.name, same_year, (), from_context=True)
+
+
+# --- сезон без года (D-38): «с лета», «летом», «за весну» → последний такой сезон в данных --------------------
+
+SEASONS = {  # основа слова → (название, первый месяц, число месяцев)
+    "лет": ("лето", 6, 3),
+    "весн": ("весна", 3, 3),
+    "весен": ("весна", 3, 3),
+    "осен": ("осень", 9, 3),
+    "зим": ("зима", 12, 3),
+}
+_SEASON_RE = re.compile(
+    r"(?<![а-яё])(с|со|за|после|до)?\s*(лет|весн|весен|осен|зим)(?:о|а|ом|ой|у|е|ы|ним|ний|няя|ой)?(?![а-яё])",
+    re.IGNORECASE,
+)
+
+
+def _add_months(ym: str, n: int) -> str:
+    y, m = int(ym[:4]), int(ym[5:7]) - 1 + n
+    return f"{y + m // 12:04d}-{m % 12 + 1:02d}"
+
+
+def season_hint(question: str, coverage_from: str | None, coverage_to: str | None) -> str | None:
+    """Подсказка модели: какой сезон без года имеется в виду. «С лета» — от начала последнего лета до конца данных."""
+    if not coverage_from or not coverage_to or _YEAR_RE.search(question):
+        return None
+    m = _SEASON_RE.search(question)
+    if not m:
+        return None
+    name, first, length = SEASONS[m.group(2).lower()]
+    year = int(coverage_to[:4])
+    start = f"{year:04d}-{first:02d}"
+    while start > coverage_to:  # последний такой сезон, который начался в данных
+        year -= 1
+        start = f"{year:04d}-{first:02d}"
+    if start < coverage_from:
+        return None
+    end = min(_add_months(start, length - 1), coverage_to)
+    if (m.group(1) or "").lower() in ("с", "со", "после"):
+        return (
+            f"В вопросе сезон без года: «{m.group(0).strip()}». Это последний такой сезон в данных: с {start} до конца "
+            f"данных ({coverage_to}). База сравнения — предыдущий сезон: {_add_months(start, -length)}.."
+            f"{_add_months(start, -1)}; периоды разной длины — сравнивай в среднем за месяц."
+        )
+    return f"В вопросе сезон без года: {name}. Это последний такой сезон в данных: {start}..{end}."

@@ -50,9 +50,9 @@ def test_change_breakdown_lost_and_new(db: Path) -> None:
     assert rows["client#4"]["share_pct"] == 100.0
     assert rows["client#3"]["status"] == "ушёл" and rows["client#3"]["change_pct"] == -100
     assert rows["client#4"]["status"] == "новый" and rows["client#4"]["change_pct"] is None
-    assert r.lost == {"count": 1, "a": 400} and r.new == {"count": 1, "b": 150}
+    assert r.lost == {"count": 1, "of": 3, "a": 400, "a_per_month": 400} and r.new["count"] == 1
     assert sum(row["change"] for row in r.rows) == pytest.approx(r.change)
-    assert sum(row["share_pct"] for row in r.rows if row["change"] < 0) == pytest.approx(100, abs=0.2)
+    assert sum(row["share_pct"] for row in r.rows if row["change_per_month"] < 0) == pytest.approx(100, abs=0.2)
 
 
 def test_slice_and_tail(db: Path) -> None:

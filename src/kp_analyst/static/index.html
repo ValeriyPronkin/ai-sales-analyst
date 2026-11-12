@@ -147,6 +147,7 @@ function periodText(p) {
 }
 function returnsText(r) {
   if (!r || r.amount === undefined) return "нет данных";
+  if (r.amount === null) return esc(r.note || "не считаются");
   return `${rub(r.amount)} (${Number(r.count).toLocaleString("ru-RU")} шт., ${esc(r.basis)}) — ${esc(r.note)}`;
 }
 function renderPassport(p, n) {

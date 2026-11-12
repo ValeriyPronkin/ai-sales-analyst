@@ -32,7 +32,12 @@ DIMENSIONS: dict[str, str] = {
     "warehouse": "s.warehouse",
     "client": f"'{CLIENT_PREFIX}' || s.client_id",
     "manager": f"'{MANAGER_PREFIX}' || COALESCE(s.manager_code, '?')",
+    # за кем клиент записан в CRM сейчас (может отличаться от менеджера продажи, D-38)
+    "crm_manager": f"'{MANAGER_PREFIX}' || COALESCE((SELECT cl.manager_code FROM clients cl "
+    "WHERE cl.client_id = s.client_id), '?')",
 }
+MANAGER_DIMS = ("manager", "crm_manager")
+FIRED_PREFIX = "Клиенты за уволенным менеджером"
 
 DQ_CLASS_TEXT = {
     "duplicate_exact": "дубли строк (исключены из расчёта)",
@@ -75,6 +80,8 @@ class Passport:
     caveats: list[str] = field(default_factory=list)
     returns: dict[str, Any] = field(default_factory=dict)
     estimates: list[dict[str, Any]] = field(default_factory=list)  # оценки, не факт (I-03: пропуски в данных)
+    cohort: dict[str, Any] | None = None  # когорта клиентов (D-38)
+    managers: dict[str, dict[str, Any]] = field(default_factory=dict)  # даты приёма/увольнения (D-38)
 
 
 @dataclass
@@ -87,6 +94,7 @@ class QueryResult:
     by: list[str]
     rows: list[dict[str, Any]]
     passport: Passport
+    clients: int = 0  # разных клиентов в срезе
 
     def to_llm_payload(self) -> dict[str, Any]:
         """То, что уходит в LLM: агрегаты и паспорт. Строк данных здесь нет по построению."""
@@ -140,12 +148,44 @@ class Slice:
     where_sql: str
     params: list[Any]
     missing: list[str]  # значения фильтров, которых нет в данных
-    flt_where: list[str]  # фильтры без периода
+    flt_where: list[str]  # фильтры без периода (включая когорту)
     flt_params: list[Any]
 
 
+@dataclass(frozen=True)
+class Cohort:
+    """Когорта клиентов (D-38): те, кто покупал в срезе `filters` за период — например, «клиенты M14 весной».
+
+    Дальше их выручка считается по всем менеджерам и складам: так видно, ушёл клиент или перешёл к другому.
+    """
+
+    filters: dict[str, list[str]]
+    month_from: str
+    month_to: str
+
+    @classmethod
+    def parse(cls, raw: Any) -> Cohort | None:
+        if not raw:
+            return None
+        if not isinstance(raw, dict) or not raw.get("filters"):
+            raise QueryError("cohort: {filters: {...}, month_from: ГГГГ-ММ, month_to: ГГГГ-ММ}")
+        mf, mt = raw.get("month_from"), raw.get("month_to")
+        _check_month(mf, "cohort.month_from")
+        _check_month(mt, "cohort.month_to")
+        if not mf or not mt or mf > mt:
+            raise QueryError("cohort: нужен период month_from..month_to")
+        return cls(_normalize_filters(raw["filters"]), mf, mt)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"filters": self.filters, "month_from": self.month_from, "month_to": self.month_to}
+
+
 def slice_where(
-    conn: sqlite3.Connection, flt: dict[str, list[str]], month_from: str | None, month_to: str | None
+    conn: sqlite3.Connection,
+    flt: dict[str, list[str]],
+    month_from: str | None,
+    month_to: str | None,
+    cohort: Cohort | None = None,
 ) -> Slice:
     where = ["s.in_revenue = 1"]
     params: list[Any] = []
@@ -172,8 +212,52 @@ def slice_where(
         params.extend(values)
         flt_where.append(where[-1])
         flt_params.extend(values)
+    if cohort:
+        cw, cp = ["c.in_revenue = 1", "c.month BETWEEN ? AND ?"], [cohort.month_from, cohort.month_to]
+        for dim, values in cohort.filters.items():
+            expr = DIMENSIONS[dim].replace("s.", "c.")
+            known = {
+                r[0]
+                for r in conn.execute(
+                    f"SELECT DISTINCT {expr} FROM sales c WHERE {expr} IN ({','.join('?' * len(values))})", values
+                )
+            }
+            missing += [f"cohort.{dim}={v}" for v in values if v not in known]
+            cw.append(f"{expr} IN ({','.join('?' * len(values))})")
+            cp.extend(values)
+        where.append(f"s.client_id IN (SELECT c.client_id FROM sales c WHERE {' AND '.join(cw)})")
+        params.extend(cp)
+        flt_where.append(where[-1])
+        flt_params.extend(cp)
     where_sql = " AND ".join(where)
     return Slice(where_sql, params, missing, flt_where, flt_params)
+
+
+def manager_info(conn: sqlite3.Connection, codes: set[str]) -> dict[str, dict[str, Any]]:
+    """Справочник менеджеров (D-38): manager#КОД → даты приёма/увольнения и сколько клиентов записано в CRM. ФИО нет."""
+    raw = sorted(c.removeprefix(MANAGER_PREFIX) for c in codes if c and c.startswith(MANAGER_PREFIX))
+    if not raw:
+        return {}
+    rows = conn.execute(
+        f"SELECT manager_code, hire_date, fire_date FROM managers WHERE manager_code IN ({','.join('?' * len(raw))})",
+        raw,
+    ).fetchall()
+    crm = dict(
+        conn.execute(
+            f"SELECT manager_code, COUNT(*) FROM clients WHERE manager_code IN ({','.join('?' * len(raw))}) "
+            "GROUP BY manager_code",
+            raw,
+        ).fetchall()
+    )
+    return {
+        f"{MANAGER_PREFIX}{code}": {"hire_date": hire, "fire_date": fire, "crm_clients": int(crm.get(code, 0))}
+        for code, hire, fire in rows
+    }
+
+
+def months_in(month_from: str, month_to: str) -> int:
+    """Число календарных месяцев в периоде (включительно)."""
+    return (int(month_to[:4]) - int(month_from[:4])) * 12 + int(month_to[5:7]) - int(month_from[5:7]) + 1
 
 
 def query(
@@ -185,6 +269,7 @@ def query(
     month_to: str | None = None,
     limit: int = 20,
     db: Path | None = None,
+    cohort: Cohort | dict[str, Any] | None = None,
 ) -> QueryResult:
     if metric != "revenue":
         raise QueryError(f"неизвестная метрика: {metric}; есть: revenue")
@@ -196,10 +281,11 @@ def query(
     _check_month(month_to, "month_to")
     limit = max(1, min(int(limit), MAX_LIMIT))
     flt = _normalize_filters(filters)
+    coh = cohort if isinstance(cohort, Cohort) or cohort is None else Cohort.parse(cohort)
 
     conn = _connect(db or clean_db_path())
     try:
-        sl = slice_where(conn, flt, month_from, month_to)
+        sl = slice_where(conn, flt, month_from, month_to, coh)
         where_sql, params, missing = sl.where_sql, sl.params, sl.missing
         flt_where, flt_params = sl.flt_where, sl.flt_params
 
@@ -207,7 +293,10 @@ def query(
         select = f"{group_cols}, " if by else ""
         group = f" GROUP BY {', '.join(DIMENSIONS[d] for d in by)}" if by else ""
         order = " ORDER BY month" if by == ["month"] else (" ORDER BY revenue DESC" if by else "")
-        sql = f"SELECT {select}SUM(s.amount) AS revenue, COUNT(*) AS lines FROM sales s WHERE {where_sql}{group}{order}"
+        sql = (
+            f"SELECT {select}SUM(s.amount) AS revenue, COUNT(*) AS lines, COUNT(DISTINCT s.client_id) AS clients "
+            f"FROM sales s WHERE {where_sql}{group}{order}"
+        )
         cur = conn.execute(sql, params)
         names = [d[0] for d in cur.description]
         groups = [dict(zip(names, r, strict=True)) for r in cur.fetchall()]
@@ -221,17 +310,46 @@ def query(
             other["revenue"] = sum(float(g["revenue"] or 0.0) for g in rest)
             other["lines"] = sum(int(g["lines"] or 0) for g in rest)
             other["groups_merged"] = len(rest)
+            other["clients"] = None  # клиенты групп пересекаются — сумма была бы неверной
             rows = [*rows, other]
         for r in rows:
             r["revenue"] = round(float(r["revenue"] or 0.0), 2)
         if by == ["month"]:
             _per_day(conn, where_sql, params, rows)
+        caveats_pre: list[str] = []
+        clients = int(
+            conn.execute(f"SELECT COUNT(DISTINCT s.client_id) FROM sales s WHERE {where_sql}", params).fetchone()[0]
+        )
+        codes = {str(r.get(d)) for r in rows for d in by if d in MANAGER_DIMS}
+        codes |= {v for d in MANAGER_DIMS for v in flt.get(d, [])}
+        codes |= {v for d in MANAGER_DIMS for v in (coh.filters.get(d, []) if coh else [])}
+        managers = manager_info(conn, codes)
+        if "crm_manager" in by:
+            for r in rows:
+                info = managers.get(str(r.get("crm_manager")), {})
+                if info.get("fire_date") and r.get("clients"):
+                    caveats_pre.append(
+                        f"{FIRED_PREFIX}: {r['clients']} клиентов среза в CRM до сих пор записаны за "
+                        f"{r['crm_manager']} (увольнение {info['fire_date']}) — их не передали другому менеджеру."
+                    )
 
         cov_min, cov_max = conn.execute("SELECT MIN(month), MAX(month) FROM sales").fetchone()
         meta = dict(conn.execute("SELECT key, value FROM build_meta").fetchall())
         caveats, estimates = _gap_notes(conn, flt_where, flt_params, month_from, month_to)
+        caveats = caveats_pre + caveats
         caveats += _caveats(conn, where_sql, params, month_from, month_to, cov_min, cov_max, total, flt)
         returns = _returns(conn, flt, month_from, month_to)
+        if coh:
+            # возвраты не привязаны к когорте — сумма по срезу без неё ввела бы в заблуждение (D-38)
+            returns = {
+                "amount": None,
+                "count": None,
+                "basis": returns.get("basis"),
+                "note": "по когорте не считаются",
+                "filtered": False,
+                "unmatched_count": 0,
+                "unmatched_amount": 0.0,
+            }
     finally:
         conn.close()
 
@@ -262,6 +380,8 @@ def query(
         caveats=caveats,
         returns=returns,
         estimates=estimates,
+        cohort=coh.as_dict() if coh else None,
+        managers=managers,
     )
     if returns["unmatched_count"] and returns["filtered"]:
         rub = f"{returns['unmatched_amount']:,.0f}".replace(",", " ")
@@ -270,7 +390,7 @@ def query(
             f"{returns['unmatched_count']} на {rub} ₽ — "
             "к какому региону, клиенту или складу они относятся, не известно; в сумму возвратов выше не вошли."
         )
-    return QueryResult(outcome, "revenue", "RUB", round(total, 2), lines, by, rows, passport)
+    return QueryResult(outcome, "revenue", "RUB", round(total, 2), lines, by, rows, passport, clients)
 
 
 def _caveats(
