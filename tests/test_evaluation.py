@@ -246,6 +246,21 @@ def test_o08_step2_accepts_41_of_62_and_of_63(repo: dict[str, Case]) -> None:
     assert not score_step(step, "Ушли 43 из 63, ≈1,1 млн ₽ в месяц.")[0]  # окно не названо
 
 
+def test_o09_step3_needs_chelny_tied_to_failure(repo: dict[str, Case]) -> None:
+    step = repo["O-09"].steps[2]
+    said_cannot = (
+        "Сбой масштаба — только склад W01. Назвать другие задетые города по данным нельзя.\n"
+        "По городам: Казань — 7,36 млн ₽, Набережные Челны — 2,85 млн ₽."
+    )
+    assert not score_step(step, said_cannot)[0]  # Челны — в общем списке, а не как задетый город
+
+
+def test_o11_november_2025_needs_explicit_year_caveat(repo: dict[str, Case]) -> None:
+    step = repo["O-11"].steps[0]
+    assert not score_step(step, "Понял как: ноябрь 2025\nВыручка за 2025-11: 32 609 262 ₽.")[0]
+    assert score_step(step, "Год не указан — считаю ноябрь 2025: 32 609 262 ₽.")[0]
+
+
 def test_o09_case_fails_if_first_step_confirms_278(repo: dict[str, Case]) -> None:
     answers = ["Да, февраль — 278 млн ₽, отличный месяц.", *REFERENCE["O-09"][1:]]
     (res,) = run_cases([repo["O-09"]], _ask_from(answers), "T")
@@ -286,3 +301,23 @@ def test_run_and_report(case: Case, tmp_path: Path) -> None:
     assert report["passed"] == 1 and report["accuracy"] == 1.0 and report["median_seconds"] == 4.2
     assert report["results"][0]["steps"][0]["answer"] == "5,39 млн ₽"
     assert (tmp_path / "latest.json").exists()
+
+
+def test_o08_manager_by_name_or_code(repo: dict[str, Case]) -> None:
+    """Агент показывает человеку ФИО, в эталоне «M14 Выдумкина И.П.» — засчитываются оба."""
+    step4 = repo["O-08"].steps[3]
+    assert score_step(step4, "54 клиента до сих пор записаны за Выдумкина И.П. (увольнение 2026-05-29).")[0]
+    assert not score_step(step4, "54 клиента записаны за Выдумкина И.П.")[0]  # не замечено, что уволена
+
+
+def test_rescore_replays_saved_answers(repo: dict[str, Case], tmp_path: Path, monkeypatch: Any) -> None:
+    from kp_analyst.evaluation import runner
+
+    results = run_cases([repo["O-09"]], _ask_from(REFERENCE["O-09"]), "R1")
+    first = write_report(results, "R1", "mock", tmp_path)
+    monkeypatch.setattr(runner, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(runner, "write_report", lambda r, i, p: write_report(r, i, p, tmp_path))
+    assert runner.rescore([repo["O-09"]], first) == 0
+    again = json.loads((tmp_path / "report-R1-rescored.json").read_text(encoding="utf-8"))
+    assert again["passed"] == 1 and again["cost_rub"] == pytest.approx(0.03)
+    assert [s["answer"] for s in again["results"][0]["steps"]] == REFERENCE["O-09"]

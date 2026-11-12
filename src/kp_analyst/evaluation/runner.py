@@ -374,15 +374,57 @@ def write_report(results: list[CaseResult], run_id: str, provider: str, out_dir:
     return path
 
 
+def replay(report: dict[str, Any]) -> Ask:
+    """Ответы прошлого прогона по question_id — чтобы пересчитать зачёт после правки критерия, не тратя денег."""
+    saved: dict[str, list[dict[str, Any]]] = {r["id"]: r["steps"] for r in report["results"]}
+
+    def ask(question: str, qid: str, context: dict[str, Any] | None) -> AskResult:
+        rest = qid.removeprefix(f"eval-{report['run_id']}-")  # «O-01» или «O-08-2» (шаг цепочки)
+        case_id, n = (rest, "1") if rest in saved else rest.rsplit("-", 1)
+        s = saved[case_id][int(n) - 1]
+        if s["question"] != question:
+            raise ValueError(f"{case_id}: вопрос шага {n} изменился — пересчёт невозможен, нужен новый прогон")
+        return AskResult(
+            qid,
+            s["status"],
+            s["answer"],
+            s.get("passports", []),
+            s.get("unverified", []),
+            understood=s.get("understood"),
+            seconds=s["seconds"],
+            cost_rub=s["cost_rub"],
+            model=s["model"],
+        )
+
+    return ask
+
+
+def rescore(cases: list[Case], report_path: Path) -> int:
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    run_id = report["run_id"]
+    ids = {r["id"] for r in report["results"]}
+    results = run_cases([c for c in cases if c.id in ids], replay(report), run_id)
+    path = write_report(results, f"{run_id}-rescored", report["provider"])
+    for r in results:
+        print(f"{'✓' if r.passed else '✗'} {r.id}  {r.verdict}")
+    print(f"Итого: {sum(r.passed for r in results)} из {len(results)} (пересчёт {run_id}); отчёт — {path.name}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Прогон кейсов eval через агента")
     parser.add_argument("--cases", type=Path, default=DEFAULT_CASES)
     parser.add_argument("--only", action="append", help="id кейса; можно несколько")
     parser.add_argument("--provider", help="провайдер из config/providers.toml (по умолчанию — default_provider)")
     parser.add_argument("--min-accuracy", type=float, help="порог доли засчитанных кейсов (D-10); ниже — код 1")
+    parser.add_argument(
+        "--rescore", type=Path, help="отчёт прогона: пересчитать зачёт по сохранённым ответам, без вызова модели"
+    )
     args = parser.parse_args(argv)
 
     cases = load_cases(args.cases)
+    if args.rescore:
+        return rescore(cases, args.rescore)
     if args.only:
         cases = [c for c in cases if c.id in set(args.only)]
         if not cases:
