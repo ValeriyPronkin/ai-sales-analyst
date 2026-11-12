@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from kp_analyst import __version__
 from kp_analyst.agent import build_agent
-from kp_analyst.agent.loop import served_model
+from kp_analyst.agent.loop import ContextError, served_model
 from kp_analyst.config import load_config
 from kp_analyst.metrics.query import clean_db_path
 
@@ -43,13 +43,18 @@ def health() -> dict[str, Any]:
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
+    # Как был понят прошлый вопрос (`understood` из прошлого ответа) — для уточнений «а по Казани?» (D-32)
+    context: dict[str, Any] | None = None
 
 
 @app.post("/ask")
 def ask(req: AskRequest) -> dict[str, Any]:
     if not clean_db_path().exists():
         raise HTTPException(503, "нет данных: сначала `make build`")
-    return build_agent(provider_name()).ask(req.question).to_dict()
+    try:
+        return build_agent(provider_name()).ask(req.question, context=req.context).to_dict()
+    except ContextError as exc:
+        raise HTTPException(422, f"контекст не принят: {exc}") from exc
 
 
 @app.get("/", response_class=HTMLResponse)

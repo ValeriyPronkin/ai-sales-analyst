@@ -18,7 +18,14 @@ from typing import Any
 import httpx
 
 from kp_analyst.agent.numbers import Number, collect_sources, mark_unverified, unverified_numbers
-from kp_analyst.agent.question import MonthAssumption, missing_years, month_without_year
+from kp_analyst.agent.question import (
+    CLARIFY_TEXT,
+    MONTH_NAMES,
+    MonthAssumption,
+    looks_like_followup,
+    missing_years,
+    month_from_context,
+)
 from kp_analyst.config import Provider, load_config
 from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, MockProvider, RawDataError, Usage
@@ -78,6 +85,10 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 этих данных пока нет, и предложи, что можешь посчитать по выручке. Ничего не выдумывай.
 6. Месяцы — в формате ГГГГ-ММ. Если месяц в вопросе без года, возьми последний такой месяц в данных и назови допущение.
 7. Возвраты (поле returns) не вычтены из выручки: назови их сумму за тот же период и срез одной строкой.
+8. Первая строка ответа — «Понял как: <город или срез>, <период>, <показатель>». Если по вопросу нельзя понять, \
+что считать, — переспроси, не гадай.
+9. Если дан контекст прошлого вопроса, а новый вопрос — уточнение («а по Казани?», «а в марте?»), меняй только \
+то, что названо в уточнении; остальное (город, период, показатель) бери из контекста.
 
 Регионы в данных: {regions}. Данные покрывают месяцы {coverage}."""
 
@@ -105,6 +116,7 @@ class AskResult:
     passports: list[dict[str, Any]] = field(default_factory=list)
     unverified: list[str] = field(default_factory=list)
     issues: list[str] = field(default_factory=list)  # что не исправилось после повтора (кроме чисел)
+    understood: dict[str, Any] | None = None  # как понят вопрос — контекст для уточнения (D-32)
     steps: int = 0
     seconds: float = 0.0
     cost_rub: float = 0.0
@@ -141,7 +153,128 @@ def tool_payload(result: QueryResult) -> dict[str, Any]:
 
 
 def human_passport(result: QueryResult) -> dict[str, Any]:
-    return {"outcome": result.outcome, "total": result.total, "unit": result.unit, **asdict(result.passport)}
+    return {
+        "outcome": result.outcome,
+        "total": result.total,
+        "unit": result.unit,
+        "by": result.by,
+        **asdict(result.passport),
+    }
+
+
+# --- контекст разговора (D-32): только метрика, фильтры, период, группировка ------------------------
+
+CONTEXT_KEYS = {"metric", "filters", "month_from", "month_to", "by"}
+_MAX_CONTEXT_VALUES = 10
+_MAX_CONTEXT_VALUE_LEN = 80
+
+
+class ContextError(ValueError):
+    """Контекст прошлого ответа не прошёл проверку."""
+
+
+def _month_ok(v: Any) -> bool:
+    return v is None or (isinstance(v, str) and len(v) == 7 and v[4] == "-" and (v[:4] + v[5:]).isdigit())
+
+
+def clean_context(ctx: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Контекст приходит от клиента — проверяем по белому списку, лишнего в модель не передаём."""
+    if not ctx:
+        return None
+    extra = set(ctx) - CONTEXT_KEYS
+    if extra:
+        raise ContextError(f"лишние поля контекста: {', '.join(sorted(extra))}")
+    if ctx.get("metric", "revenue") != "revenue":
+        raise ContextError("в контексте неизвестная метрика")
+    filters: dict[str, list[str]] = {}
+    for dim, values in (ctx.get("filters") or {}).items():
+        vals = values if isinstance(values, list) else [values]
+        if dim not in DIMENSIONS or len(vals) > _MAX_CONTEXT_VALUES:
+            raise ContextError(f"фильтр контекста не принят: {dim}")
+        if not all(isinstance(v, str) and 0 < len(v) <= _MAX_CONTEXT_VALUE_LEN for v in vals):
+            raise ContextError(f"значения фильтра {dim} не приняты")
+        filters[dim] = list(vals)
+    by = ctx.get("by") or []
+    if not isinstance(by, list) or any(b not in DIMENSIONS for b in by):
+        raise ContextError("группировка контекста не принята")
+    if not (_month_ok(ctx.get("month_from")) and _month_ok(ctx.get("month_to"))):
+        raise ContextError("период контекста — ГГГГ-ММ")
+    return {
+        "metric": "revenue",
+        "filters": filters,
+        "month_from": ctx.get("month_from"),
+        "month_to": ctx.get("month_to"),
+        "by": by,
+    }
+
+
+def understood_from(passport: dict[str, Any]) -> dict[str, Any]:
+    p = passport.get("period") or {}
+    return {
+        "metric": passport.get("metric", "revenue"),
+        "filters": passport.get("filters") or {},
+        "month_from": p.get("month_from"),
+        "month_to": p.get("month_to"),
+        "by": passport.get("by") or [],
+    }
+
+
+def _month_text(ym: str) -> str:
+    return f"{MONTH_NAMES[int(ym[5:7])]} {ym[:4]}"
+
+
+_BY_TEXT = {
+    "month": "месяцам",
+    "region": "регионам",
+    "warehouse": "складам",
+    "client": "клиентам",
+    "manager": "менеджерам",
+}
+_FILTER_TEXT = {"warehouse": "склад", "client": "клиент", "manager": "менеджер", "month": "месяц"}
+
+
+def understood_text(u: dict[str, Any]) -> str:
+    """«Понял как: Казань, февраль 2026, выручка» — из того, что реально посчитано."""
+    f = u.get("filters") or {}
+    parts = [", ".join(f["region"]) if f.get("region") else "все регионы"]
+    parts += [f"{_FILTER_TEXT.get(d, d)} {', '.join(v)}" for d, v in f.items() if d != "region"]
+    mf, mt = u.get("month_from"), u.get("month_to")
+    if mf and mt:
+        parts.append(_month_text(mf) if mf == mt else f"{_month_text(mf)} — {_month_text(mt)}")
+    elif mf or mt:
+        parts.append(f"с {_month_text(mf)}" if mf else f"по {_month_text(mt or '')}")
+    else:
+        parts.append("весь период данных")
+    metric = "выручка" + (f" по {', '.join(_BY_TEXT.get(b, b) for b in u['by'])}" if u.get("by") else "")
+    parts.append(metric)
+    return "Понял как: " + ", ".join(parts)
+
+
+def context_message(ctx: dict[str, Any]) -> str:
+    return (
+        "Контекст прошлого вопроса в этом разговоре (как он был понят и посчитан): "
+        + json.dumps(ctx, ensure_ascii=False)
+        + ". Если новый вопрос — уточнение, меняй только то, что в нём названо."
+    )
+
+
+def _primary(passports: list[dict[str, Any]], assumption: MonthAssumption | None) -> dict[str, Any] | None:
+    if assumption:
+        for p in passports:
+            if (p.get("period") or {}).get("month_from") == assumption.chosen:
+                return p
+    return next((p for p in passports if p.get("outcome") == "ok"), passports[0] if passports else None)
+
+
+def with_understood_line(answer: str, line: str | None) -> str:
+    """Первая строка ответа — «Понял как: …». Если посчитано по данным, строку пишет код (её нельзя «перепутать»)."""
+    lines = answer.splitlines()
+    if line:
+        lines = [x for x in lines if not x.strip().lower().startswith("понял как")]
+        return line + "\n\n" + "\n".join(lines).strip()
+    if lines and lines[0].strip().lower().startswith("понял как"):
+        return answer
+    return "Понял как: без расчёта по данным.\n\n" + answer
 
 
 def run_tool(arguments: str | dict[str, Any] | None) -> QueryResult:
@@ -216,15 +349,21 @@ class Agent:
         self.deadline_s = deadline_s
         self.clock = clock
 
-    def ask(self, question: str, question_id: str | None = None) -> AskResult:
+    def ask(self, question: str, question_id: str | None = None, context: dict[str, Any] | None = None) -> AskResult:
         qid = question_id or uuid.uuid4().hex[:12]
         started = self.clock()
+        ctx = clean_context(context)
+        if ctx is None and looks_like_followup(question):
+            # «А по Казани?» без прошлого вопроса — переспрашиваем, а не гадаем; модель не нужна
+            return AskResult(qid, "clarify", CLARIFY_TEXT, model=served_model(self.llm.provider_cfg))
         cov_from, cov_to = data_coverage()
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": _system_prompt(cov_from, cov_to)},
             {"role": "user", "content": question},
         ]
-        assumption = month_without_year(question, cov_from, cov_to)
+        if ctx:
+            messages.append({"role": "system", "content": context_message(ctx)})
+        assumption = month_from_context(question, (ctx or {}).get("month_from"), cov_from, cov_to)
         if assumption:
             messages.append({"role": "system", "content": assumption.hint()})
         payloads: list[dict[str, Any]] = []
@@ -277,6 +416,11 @@ class Agent:
                 note = mark_unverified(last_text, unverified_numbers(last_text, sources)) + "\n\n" + note
             result = AskResult(qid, "no_answer", note, passports)
 
+        primary = _primary(passports, assumption)
+        if result.status in ("ok", "unverified"):
+            result.understood = understood_from(primary) if primary else None
+            line = understood_text(result.understood) if result.understood else None
+            result.answer = with_understood_line(result.answer, line)
         result.answer = self.llm.guard.pseudonymizer.reveal(result.answer)
         result.steps = steps
         result.seconds = round(self.clock() - started, 2)

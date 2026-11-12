@@ -140,7 +140,8 @@ def test_invented_number_retried_then_fixed(tmp_path: Path, clean_db: Path) -> N
         scripted(tool_call({}), text("Выручка 2 000 ₽, рост 17 %."), text("Выручка 2 000 ₽.")),
     )
     r = agent.ask("Выручка?")
-    assert r.status == "ok" and r.answer == "Выручка 2 000 ₽."
+    assert r.status == "ok"
+    assert r.answer == "Понял как: все регионы, весь период данных, выручка\n\nВыручка 2 000 ₽."
     assert "17 %" in mock.calls[-1][-1]["content"]  # модели сказали, какое число не подтверждено
 
 
@@ -348,3 +349,99 @@ def test_same_model_name_in_header_and_answer(monkeypatch: pytest.MonkeyPatch) -
     health = TestClient(app).get("/health").json()
     cfg = load_config().provider()
     assert health["model"] == served_model(cfg) == (cfg.extra or {}).get("served_as", cfg.model)
+
+
+# --- разговор с уточнениями (D-32) ---------------------------------------------------------------
+
+
+def conversational_mock(messages: list[dict[str, Any]]) -> ChatResponse:
+    """Mock, который ведёт себя как модель: берёт контекст из системной строки и меняет только названное."""
+    import re as _re
+
+    last = messages[-1]
+    if last["role"] == "tool":
+        data = json.loads(last["content"])
+        return text(f"Выручка — {data['total']:,.0f} ₽.".replace(",", " "))
+    question = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+    ctx_msg = next((m["content"] for m in messages if m["role"] == "system" and "Контекст" in m["content"]), "")
+    ctx = json.loads(ctx_msg[ctx_msg.index("{") : ctx_msg.rindex("}") + 1]) if ctx_msg else {}
+    region = (ctx.get("filters") or {}).get("region", [None])[0]
+    month = ctx.get("month_from")
+    for name in ("Альфа", "Бета"):
+        if name[:3].lower() in question.lower():
+            region = name
+    hint = next((m["content"] for m in messages if m["content"].startswith("В вопросе месяц без года")), "")
+    found = _re.findall(r"\d{4}-\d{2}", hint) or _re.findall(r"\d{4}-\d{2}", question)
+    if found:
+        month = found[-1]
+    args: dict[str, Any] = {"filters": {"region": region}} if region else {}
+    if month:
+        args |= {"month_from": month, "month_to": month}
+    return tool_call(args)
+
+
+def test_chain_of_three_followups(tmp_path: Path, clean_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """«Альфа за 2025-02?» → «А по Бете?» → «А в январе?»: контекст идёт через API, ответ — по срезу."""
+    import kp_analyst.app as app_mod
+    import kp_analyst.llm.client as client_mod
+
+    monkeypatch.setattr(client_mod, "BUILD_DIR", tmp_path)
+    monkeypatch.setattr(
+        app_mod, "build_agent", lambda _name=None: make_agent(tmp_path, clean_db, conversational_mock)[0]
+    )
+    client = TestClient(app_mod.app)
+
+    first = client.post("/ask", json={"question": "Сколько Альфа наторговала за 2025-02?"}).json()
+    assert first["answer"].startswith("Понял как: Альфа, февраль 2025, выручка")
+    assert first["understood"]["filters"] == {"region": ["Альфа"]} and "300 ₽" in first["answer"]
+
+    second = client.post("/ask", json={"question": "А по Бете?", "context": first["understood"]}).json()
+    assert second["answer"].startswith("Понял как: Бета, февраль 2025, выручка")
+    assert second["passports"][0]["total"] == 200  # Бета 2025-02: строка с пустым статусом
+
+    third = client.post("/ask", json={"question": "А в январе?", "context": second["understood"]}).json()
+    assert third["answer"].startswith("Понял как: Бета, январь 2025, выручка")  # год — из прошлого вопроса
+    assert third["passports"][0]["total"] == 500 and third["status"] == "ok"
+
+
+def test_followup_without_previous_question_asks_back(tmp_path: Path, clean_db: Path) -> None:
+    agent, mock = make_agent(tmp_path, clean_db, conversational_mock)
+    r = agent.ask("А по Казани?")
+    assert r.status == "clarify" and "Уточните" in r.answer and r.answer.startswith("Понял как:")
+    assert mock.calls == [] and r.understood is None  # не гадаем и не тратим вызов модели
+
+
+def test_context_goes_to_model_as_aggregates_only(tmp_path: Path, clean_db: Path) -> None:
+    agent, mock = make_agent(tmp_path, clean_db, conversational_mock)
+    ctx = {"metric": "revenue", "filters": {"client": ["client#1"]}, "month_from": "2025-02", "month_to": "2025-02"}
+    agent.ask("А за январь 2025?", context=ctx)
+    sent = json.dumps(mock.calls, ensure_ascii=False)
+    assert "client#1" in sent and CLIENT_NAME not in sent
+
+
+@pytest.mark.parametrize(
+    "ctx",
+    [
+        {"metric": "margin"},
+        {"filters": {"client_name": ["x"]}},
+        {"month_from": "2025-1"},
+        {"rows": [{"order_id": "1"}]},
+        {"filters": {"region": ["x" * 200]}},
+    ],
+)
+def test_bad_context_rejected(ctx: dict[str, Any], clean_db: Path) -> None:
+    from kp_analyst.app import app
+
+    resp = TestClient(app).post("/ask", json={"question": "А по Бете?", "context": ctx})
+    assert resp.status_code == 422
+
+
+def test_understood_line_written_by_code_not_model(tmp_path: Path, clean_db: Path) -> None:
+    agent, _ = make_agent(
+        tmp_path,
+        clean_db,
+        scripted(tool_call({"filters": {"region": "Бета"}}), text("Понял как: Альфа, март.\nВыручка 700 ₽.")),
+    )
+    r = agent.ask("Выручка Беты?")
+    assert r.answer.splitlines()[0] == "Понял как: Бета, весь период данных, выручка"
+    assert r.answer.count("Понял как") == 1

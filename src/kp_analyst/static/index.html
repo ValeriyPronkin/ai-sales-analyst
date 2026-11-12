@@ -20,7 +20,9 @@
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text);
          font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 16px 0; min-height: 100vh; display: flex;
+         flex-direction: column; }
+  #results { flex: 1; }
   h1 { font-size: 22px; margin: 0 0 4px; }
   .sub { color: var(--muted); font-size: 14px; margin-bottom: 20px; }
   form { display: flex; gap: 8px; align-items: stretch; }
@@ -30,7 +32,15 @@
   button { padding: 0 22px; font: inherit; font-weight: 600; color: var(--accent-text); background: var(--accent);
            border: 0; border-radius: 10px; cursor: pointer; }
   button:disabled { opacity: .55; cursor: wait; }
-  .examples { margin: 10px 0 24px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .composer { position: sticky; bottom: 0; background: var(--bg); padding: 12px 0 16px;
+              border-top: 1px solid var(--line); }
+  .examples { margin: 0 0 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .convo { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px;
+           color: var(--muted); font-size: 13px; }
+  .convo button { padding: 4px 10px; font-size: 13px; font-weight: 400; color: var(--muted); background: transparent;
+                  border: 1px solid var(--line); border-radius: 8px; }
+  .answer p.understood { color: var(--muted); font-size: 14px; border-left: 3px solid var(--accent);
+                         padding-left: 8px; }
   .examples button { padding: 4px 10px; font-size: 13px; font-weight: 400; color: var(--muted);
                      background: transparent; border: 1px solid var(--line); border-radius: 999px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px;
@@ -64,17 +74,20 @@
   <h1>ИИ-аналитик продаж</h1>
   <div class="sub" id="health">Проверяю сервис…</div>
 
-  <form id="ask">
-    <textarea id="question" placeholder="Например: сколько Самара наторговала в марте?" required></textarea>
-    <button type="submit" id="send">Спросить</button>
-  </form>
-  <div class="examples" id="examples">
-    <button type="button">Какая выручка в Казани за март 2025?</button>
-    <button type="button">Топ-5 клиентов Самары за 2026-03</button>
-    <button type="button">Выручка по регионам за сентябрь 2026</button>
-  </div>
-
   <div id="results"></div>
+
+  <div class="composer">
+    <div class="examples" id="examples">
+      <button type="button">Какая выручка в Казани за март 2025?</button>
+      <button type="button">Топ-5 клиентов Самары за 2026-03</button>
+      <button type="button">Выручка по регионам за сентябрь 2026</button>
+    </div>
+    <form id="ask">
+      <textarea id="question" placeholder="Например: сколько Самара наторговала в марте? Потом: «А по Казани?»" required></textarea>
+      <button type="submit" id="send">Спросить</button>
+    </form>
+    <div class="convo"><span id="ctx">Новый разговор</span><button type="button" id="reset">Новый разговор</button></div>
+  </div>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -109,7 +122,8 @@ function renderAnswer(text) {
     } else if (line) {
       const para = [];
       while (i < lines.length && lines[i].trim() && !/^(\||[-*•]\s)/.test(lines[i].trim())) para.push(lines[i++].trim());
-      out.push(`<p>${para.map(inline).join("<br>")}</p>`);
+      const cls = /^понял как:/i.test(para[0]) ? ' class="understood"' : "";
+      out.push(`<p${cls}>${para.map(inline).join("<br>")}</p>`);
     } else i++;
   }
   return out.join("");
@@ -120,6 +134,7 @@ const STATUS = {
   no_answer: ["warn", "Не досчитано: не уложились в лимит времени или шагов"],
   budget: ["bad", "Лимит расходов на модель"],
   error: ["bad", "Ошибка"],
+  clarify: ["warn", "Нужно уточнение"],
 };
 
 function filtersText(f) {
@@ -163,23 +178,36 @@ function renderResult(card, question, r) {
     <div class="meta">${esc(r.model)} · ${Number(r.seconds).toLocaleString("ru-RU")} с · ${cost} ₽ · шагов: ${r.steps}</div>${pass}`;
 }
 
+// Контекст разговора — как понят прошлый вопрос (understood). В модель уходит только он, не переписка (D-32).
+let context = null;
+function showContext() {
+  $("ctx").textContent = context ? "Уточнения относятся к прошлому вопросу" : "Новый разговор";
+  $("examples").style.display = $("results").children.length ? "none" : "";
+}
+
 async function ask(question) {
   const card = document.createElement("div");
   card.className = "card";
-  $("results").prepend(card);
+  $("results").append(card);
+  showContext();
+  card.scrollIntoView({behavior: "smooth", block: "start"});
   const started = Date.now();
   const tick = () => { card.innerHTML = `<div class="q">${esc(question)}</div><div class="wait">Считаю… ${Math.round((Date.now() - started) / 1000)} с</div>`; };
   tick();
   const timer = setInterval(tick, 1000);
   $("send").disabled = true;
   try {
-    const resp = await fetch("/ask", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({question})});
+    const resp = await fetch("/ask", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({question, context})});
     const data = await resp.json();
     clearInterval(timer);
     if (!resp.ok) {
       const msg = typeof data.detail === "string" ? data.detail : `ошибка ${resp.status}`;
       card.innerHTML = `<div class="q">${esc(question)}</div><div class="badge bad">${esc(msg)}</div>`;
-    } else renderResult(card, question, data);
+    } else {
+      renderResult(card, question, data);
+      if (data.understood) context = data.understood;  // ответ без расчёта (отказ, переспрос) контекст не меняет
+      showContext();
+    }
   } catch (e) {
     clearInterval(timer);
     card.innerHTML = `<div class="q">${esc(question)}</div><div class="badge bad">Сервис не ответил: ${esc(e.message)}</div>`;
@@ -191,10 +219,16 @@ async function ask(question) {
 $("ask").addEventListener("submit", (e) => {
   e.preventDefault();
   const q = $("question").value.trim();
-  if (q && !$("send").disabled) ask(q);
+  if (q && !$("send").disabled) { $("question").value = ""; ask(q); }
 });
 $("question").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) $("ask").requestSubmit();
+});
+$("reset").addEventListener("click", () => {
+  context = null;
+  $("results").innerHTML = "";
+  showContext();
+  $("question").focus();
 });
 $("examples").addEventListener("click", (e) => {
   if (e.target.tagName === "BUTTON") { $("question").value = e.target.textContent; $("question").focus(); }
@@ -202,7 +236,7 @@ $("examples").addEventListener("click", (e) => {
 
 // /?q=вопрос — задать сразу (ссылка на вопрос, запись демо)
 const preset = new URLSearchParams(location.search).get("q");
-if (preset) { $("question").value = preset; ask(preset); }
+if (preset) ask(preset);
 
 fetch("/health").then((r) => r.json()).then((h) => {
   const data = h.data_ready ? "данные загружены" : "данных нет — выполните make build";

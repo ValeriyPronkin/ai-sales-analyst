@@ -51,8 +51,14 @@ class MonthAssumption:
     name: str  # «февраль»
     chosen: str  # ГГГГ-ММ — последний такой месяц в данных
     others: tuple[str, ...]  # другие годы с этим месяцем в данных, от новых к старым
+    from_context: bool = False  # год взят из прошлого вопроса разговора
 
     def hint(self) -> str:
+        if self.from_context:
+            return (
+                f"В вопросе месяц без года: {self.name}. Это уточнение к прошлому вопросу — бери год оттуда: "
+                f"{self.chosen}."
+            )
         if not self.others:
             return (
                 f"В вопросе месяц без года: {self.name}. В данных он есть только как {self.chosen} — считай его "
@@ -93,9 +99,45 @@ def month_without_year(question: str, coverage_from: str | None, coverage_to: st
 
 
 def missing_years(answer: str, assumption: MonthAssumption) -> list[str]:
-    """Каких месяцев из допущения нет в ответе (по году): выбранный обязателен, другие — одной строкой."""
+    """Каких месяцев из допущения нет в ответе (по году): выбранный обязателен, другие — одной строкой.
+
+    Год из прошлого вопроса не требуем: его показывает строка «Понял как», которую пишет код.
+    """
+    if assumption.from_context:
+        return []
     missing = []
     for ym in (assumption.chosen, *assumption.others):
         if ym[:4] not in answer:
             missing.append(ym)
     return missing
+
+
+# --- разговор с уточнениями (D-32) ---------------------------------------------------------------
+
+# «А по Казани?», «А в марте?», «И за квартал?» — короткий вопрос, который опирается на прошлый
+_FOLLOWUP_RE = re.compile(r"^\s*(?:а|и|ну\s+а|тогда|а\s+если)(?:[\s,]|$)", re.IGNORECASE)
+FOLLOWUP_MAX_WORDS = 7
+
+CLARIFY_TEXT = (
+    "Понял как: уточнение, но прошлого вопроса в этом разговоре нет.\n\n"
+    "Уточните, пожалуйста, что посчитать: показатель, город и период. "
+    "Например: «Выручка Казани за февраль 2026»."
+)
+
+
+def looks_like_followup(question: str) -> bool:
+    return bool(_FOLLOWUP_RE.match(question)) and len(question.split()) <= FOLLOWUP_MAX_WORDS
+
+
+def month_from_context(
+    question: str, context_month: str | None, coverage_from: str | None, coverage_to: str | None
+) -> MonthAssumption | None:
+    """«А в марте?» после вопроса о феврале 2026 → март 2026: год берём из прошлого вопроса, если он есть в данных."""
+    found = month_without_year(question, coverage_from, coverage_to)
+    if not found or not context_month:
+        return found
+    year = context_month[:4]
+    same_year = next((ym for ym in (found.chosen, *found.others) if ym.startswith(year)), None)
+    if same_year is None:
+        return found
+    return MonthAssumption(found.name, same_year, (), from_context=True)
