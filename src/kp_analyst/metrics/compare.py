@@ -173,6 +173,7 @@ def compare(
     passport = {
         "outcome": outcome,
         "total": round(change if same else b.total / mb - a.total / ma, 2),
+        "total_per_month": not same,  # total — изменение в среднем за месяц (периоды разной длины)
         "unit": "RUB",
         "by": [by],
         "metric": "revenue_change",

@@ -174,9 +174,12 @@ function renderResult(card, question, r) {
   const pass = (r.passports || []).length
     ? `<details><summary>Считал так (${r.passports.length})</summary>${r.passports.map((p, i) => renderPassport(p, i + 1)).join("")}</details>`
     : "";
+  const trace = (r.trace || []).length
+    ? `<details><summary>Шаги (${r.trace.length})</summary><ol>${r.trace.map((t) => `<li>${esc(t)}</li>`).join("")}</ol></details>`
+    : "";
   const cost = Number(r.cost_rub).toLocaleString("ru-RU", {maximumFractionDigits: 4});
   card.innerHTML = `<div class="q">${esc(question)}</div>${badge}<div class="answer">${renderAnswer(r.answer)}</div>
-    <div class="meta">${esc(r.model)} · ${Number(r.seconds).toLocaleString("ru-RU")} с · ${cost} ₽ · шагов: ${r.steps}</div>${pass}`;
+    <div class="meta">${esc(r.model)} · ${Number(r.seconds).toLocaleString("ru-RU")} с · ${cost} ₽ · шагов: ${r.steps}</div>${trace}${pass}`;
 }
 
 // Контекст разговора — как понят прошлый вопрос (understood). В модель уходит только он, не переписка (D-32).

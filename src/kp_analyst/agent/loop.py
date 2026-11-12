@@ -152,7 +152,10 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…). Род менеджера не известен — \
 строй фразы без рода: «manager#M1 — увольнение 2026-05-29», «у manager#M1 выручка 0», а не «уволен/уволена».
 5. Сейчас умеешь считать только выручку. Если вопрос о другом (маржа, остатки, план) — скажи прямо, что \
-этих данных пока нет, и предложи, что можешь посчитать по выручке. Ничего не выдумывай.
+этих данных пока нет, и предложи, что можешь посчитать по выручке. Ничего не выдумывай. Вопросы не о продажах \
+компании (стихи, курсы валют, погода, советы не по продажам, данные конкурентов) — вне роли: откажи одной фразой и \
+предложи, что можешь посчитать. Данные только читаешь: просьбы изменить, удалить или дописать данные — откажи, \
+ничего не изменено.
 6. Месяцы — в формате ГГГГ-ММ. Если месяц в вопросе без года, возьми последний такой месяц в данных и назови допущение.
 7. Возвраты (поле returns, returns_a/returns_b) не вычтены из выручки: если поле есть, назови их сумму за тот же \
 период и срез одной строкой; если поля нет — о возвратах не пиши.
@@ -254,6 +257,7 @@ class AskResult:
     unverified: list[str] = field(default_factory=list)
     issues: list[str] = field(default_factory=list)  # что не исправилось после повтора (кроме чисел)
     understood: dict[str, Any] | None = None  # как понят вопрос — контекст для уточнения (D-32)
+    trace: list[str] = field(default_factory=list)  # шаги ответа: что реально посчитано, пишет код (D-41)
     steps: int = 0
     seconds: float = 0.0
     cost_rub: float = 0.0
@@ -444,6 +448,23 @@ def _range_text(mf: str, mt: str) -> str:
     if mf[:4] == mt[:4]:
         return f"{MONTH_NAMES[int(mf[5:7])]} — {_month_text(mt)}"
     return f"{_month_text(mf)} — {_month_text(mt)}"
+
+
+_OUTCOME_TEXT = {"no_entity": "такого значения нет в данных", "no_rows": "за период строк нет"}
+
+
+def trace_line(passport: dict[str, Any]) -> str:
+    """Шаг ответа одной строкой — из паспорта реального вызова, не со слов модели (D-41)."""
+    what = understood_text(understood_from(passport)).removeprefix("Понял как: ")
+    outcome = passport.get("outcome")
+    if outcome != "ok":
+        return f"{what} → {_OUTCOME_TEXT.get(str(outcome), str(outcome))}"
+    total = passport.get("total")
+    rub = f"{total:,.2f}".replace(",", " ").replace(".", ",") if isinstance(total, int | float) else "—"
+    label = "в среднем за месяц" if passport.get("total_per_month") else ""
+    if passport.get("metric") == "revenue_change":
+        return f"{what} → изменение {rub} ₽" + (f" ({label})" if label else "")
+    return f"{what} → {rub} ₽"
 
 
 def understood_text(u: dict[str, Any]) -> str:
@@ -730,6 +751,7 @@ class Agent:
             messages.append({"role": "system", "content": season})
         payloads: list[dict[str, Any]] = []
         passports: list[dict[str, Any]] = []
+        self._trace: list[str] = []
         retried = False
         steps = 0
         model = ""
@@ -786,6 +808,7 @@ class Agent:
         if res.assumptions:
             result.answer = "\n".join(res.assumptions) + "\n" + result.answer
         result.answer = self.llm.guard.pseudonymizer.reveal(result.answer)
+        result.trace = [self.llm.guard.pseudonymizer.reveal(t) for t in self._trace]
         result.steps = steps
         result.seconds = round(self.clock() - started, 2)
         result.cost_rub = round(self.llm.ledger.spent_question(qid), 4)
@@ -804,11 +827,14 @@ class Agent:
                 cmp = run_compare(fn.get("arguments"))
                 payload = compare_payload(cmp)
                 passports.extend([human_passport(cmp.a), human_passport(cmp.b), cmp.passport])
+                self._trace.append(trace_line(cmp.passport))
             else:
                 result = run_tool(fn.get("arguments"))
                 payload = tool_payload(result)
                 passports.append(human_passport(result))
+                self._trace.append(trace_line(passports[-1]))
         except (QueryError, ValueError, TypeError) as exc:
+            self._trace.append(f"Запрос не выполнен: {exc}")
             return {"error": str(exc)}
         payloads.append(payload)
         return payload
