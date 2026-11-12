@@ -1,0 +1,39 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(make *)",
+      "Bash(uv *)",
+      "Bash(uv run *)",
+      "Bash(python3 *)",
+      "Bash(pytest *)",
+      "Bash(ruff *)",
+      "Bash(sqlite3 *)",
+      "Bash(curl -fsS localhost:*)",
+      "Bash(curl -s localhost:*)",
+      "Bash(kill *)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git checkout *)",
+      "Bash(git switch *)",
+      "Bash(git branch *)",
+      "Bash(gitleaks *)",
+      "Bash(docker compose *)",
+      "Edit(./**)",
+      "Write(./**)"
+    ],
+    "deny": [
+      "Bash(git push*)",
+      "Bash(git reset --hard*)",
+      "Bash(rm -rf *)",
+      "Read(./.env)",
+      "Read(~/hackathon-test-02-key/**)",
+      "Read(~/hackathon-test-02-eval/**)",
+      "Read(~/spravka_reports/**)",
+      "Edit(./task/**)",
+      "Edit(./.claude/**)"
+    ]
+  }
+}
