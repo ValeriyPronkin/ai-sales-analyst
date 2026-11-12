@@ -1,4 +1,4 @@
-.PHONY: install run build eval check lint types test stubs third-party secrets hooks smoke
+.PHONY: setup install run build eval check lint types test stubs third-party secrets hooks smoke
 
 PORT ?= 8000
 
@@ -40,9 +40,13 @@ third-party:
 secrets:
 	gitleaks git --no-banner --redact
 
-## Pre-commit хук: gitleaks по индексу перед каждым коммитом
+## Первый запуск после клона: зависимости и git-хуки из .githooks
+## (pre-commit — gitleaks, pre-push — запрет push в main)
+setup: install hooks
+
 hooks:
-	sh scripts/install_hooks.sh
+	git config core.hooksPath .githooks
+	@echo "git-хуки включены: .githooks (pre-commit, pre-push)"
 
 ## Смоук из чистого окружения: сборка образа и /health
 smoke:

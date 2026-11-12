@@ -91,7 +91,7 @@ make eval ONLY=O-01    # один кейс
 | `make check` | линт, типы, тесты, сверка заглушек и `THIRD_PARTY.md`, gitleaks |
 | `make smoke` | собрать образ, поднять, проверить `/health`; если данные есть — `/ask` на mock |
 | `make eval` | прогон кейсов `eval/cases.toml` через агента, отчёт `build/eval/latest.json` |
-| `make hooks` | поставить pre-commit хук с gitleaks |
+| `make setup` | первый запуск после клона: зависимости и git-хуки из `.githooks` (pre-commit — gitleaks, pre-push — запрет push в `main`) |
 
 ## Ограничения
 
