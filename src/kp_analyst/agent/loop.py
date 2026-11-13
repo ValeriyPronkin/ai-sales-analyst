@@ -19,7 +19,7 @@ from typing import Any
 
 import httpx
 
-from kp_analyst.agent.entities import Index, resolve
+from kp_analyst.agent.entities import Index, ManagerRef, load_managers, norm, resolve, resolve_manager
 from kp_analyst.agent.numbers import Number, collect_sources, extract_numbers, mark_unverified, unverified_numbers
 from kp_analyst.agent.question import (
     CLARIFY_TEXT,
@@ -401,6 +401,39 @@ def today_iso() -> str:
     return os.environ.get("KP_TODAY") or dt.datetime.now(dt.timezone(dt.timedelta(hours=3))).date().isoformat()
 
 
+# Ответ модели проверке, а не человеку (П-11, П-23): человек первого ответа не видел
+CHECKER_TALK = re.compile(
+    r"признаю\s+ошибк\w*|я\s+(?:сказал|написал|ошиб\w*|указал)|исправля\w*\s+(?:ответ|формулиров\w*)|"
+    r"пересобира\w*|перепроверя\w*|по\s+(?:вашему|замечанию|списку\s+полей)|как\s+вы\s+указали|"
+    r"предыдущ\w+\s+ответ\w*|ранее\s+я",
+    re.IGNORECASE,
+)
+RETRY_TALK = (
+    "В ответе есть обращение к проверке («{phrase}»). Человек первого ответа не видел: напиши ответ заново, "
+    "сразу ему, без упоминания исправлений и проверок."
+)
+# Технические имена (П-12, П-23): поля, таблицы, файлы, инструменты — человеку словами
+_TECH = re.compile(
+    r"(?<![\w#])(?:[a-z]+(?:_[a-z0-9]+)+|[a-z]+\.[a-z_]+(?:\.[a-z_]+)*|[\w-]+\.(?:db|csv|toml|py)|"
+    r"(?:manager|client)#(?:КОД|ID|…|\.\.\.))(?![\w])"
+)
+RETRY_TECH = (
+    "В ответе технические имена: {names}. Человек их не знает — назови словами (например, «выручка в день», "
+    "«доля возвратов», «выполнение плана», «справочник клиентов»), без имён полей, таблиц, файлов и инструментов."
+)
+
+
+def technical_names(text: str) -> list[str]:
+    """Идентификаторы с «_», «.» или «#» вне чисел и псевдонимов клиентов/менеджеров с кодом."""
+    return sorted(
+        {
+            m.group(0)
+            for m in _TECH.finditer(text)
+            if not m.group(0).startswith(("client#", "manager#")) or m.group(0).endswith(("КОД", "ID", "…", "..."))
+        }
+    )
+
+
 def unconfirmed_no_data(text: str, payloads: list[dict[str, Any]]) -> str | None:
     """Ответ говорит «в данных нет», а ни один исход инструмента этого не подтверждает."""
     m = NO_DATA_CLAIM.search(text)
@@ -767,11 +800,15 @@ def _primary(
     return next((p for p in passports if p.get("outcome") == "ok"), passports[0] if passports else None)
 
 
+_INLINE_UNDERSTOOD = re.compile(r"\s*Понял как:[^\n]*", re.IGNORECASE)
+
+
 def with_understood_line(answer: str, line: str | None) -> str:
     """Первая строка ответа — «Понял как: …». Если посчитано по данным, строку пишет код (её нельзя «перепутать»)."""
     lines = answer.splitlines()
     if line:
-        lines = [x for x in lines if not x.strip().lower().startswith("понял как")]
+        # строку «Понял как» пишет код; модельная — и в начале строки, и посреди неё (П-18) — убирается
+        lines = [_INLINE_UNDERSTOOD.sub("", x).rstrip() for x in lines if not x.strip().lower().startswith("понял как")]
         return line + "\n\n" + "\n".join(lines).strip()
     if lines and lines[0].strip().lower().startswith("понял как"):
         return answer
@@ -1033,6 +1070,14 @@ def answer_issues(
     if rel and not rel_period_counted(payloads, rel):
         prompts.append(RETRY_REL.format(phrase=rel.phrase, period=f"{rel.month_from}..{rel.month_to}"))
         issues.append(f"период «{rel.phrase}» посчитан не за {rel.month_from}..{rel.month_to}")
+    talk = CHECKER_TALK.search(text)
+    if talk:
+        prompts.append(RETRY_TALK.format(phrase=talk.group(0)))
+        issues.append(f"ответ обращается к проверке: «{talk.group(0)}»")
+    tech = technical_names(text)
+    if tech:
+        prompts.append(RETRY_TECH.format(names=", ".join(tech[:5])))
+        issues.append(f"технические имена в ответе: {', '.join(tech[:5])}")
     no_data = unconfirmed_no_data(text, payloads)
     if no_data:
         prompts.append(RETRY_NO_DATA.format(claim=no_data))
@@ -1078,8 +1123,14 @@ class Agent:
         if ctx is None and looks_like_followup(question):
             # «А по Казани?» без прошлого вопроса — переспрашиваем, а не гадаем; модель не нужна
             return AskResult(qid, "clarify", CLARIFY_TEXT, model=served_model(self.llm.provider_cfg))
+        # Менеджер по фамилии (П-13, D-57): нет такой, но есть похожие — переспрос без модели; тёзки — подсказка
+        index = entity_index()
+        mres = resolve_manager(question, manager_index(), set(index.client_vocab) | {norm(r) for r in index.regions})
+        if mres.clarify:
+            return AskResult(qid, "clarify", mres.clarify, model=served_model(self.llm.provider_cfg))
+        question = mres.question
         # Названия городов и клиентов: другое написание → точное + допущение; несколько похожих → переспрос (D-40)
-        res = resolve(question, entity_index())
+        res = resolve(question, index)
         if res.clarify:
             return AskResult(qid, "clarify", res.clarify, model=served_model(self.llm.provider_cfg))
         question = res.question
@@ -1090,6 +1141,8 @@ class Agent:
         ]
         if ctx:
             messages.append({"role": "system", "content": context_message(ctx)})
+        if mres.hint:
+            messages.append({"role": "system", "content": mres.hint})
         rel = relative_period(question, today_iso(), cov_from, cov_to)
         assumption = None if rel else month_from_context(question, (ctx or {}).get("month_from"), cov_from, cov_to)
         if rel:
@@ -1162,8 +1215,10 @@ class Agent:
             result.answer = absent + "\n" + result.answer
         if res.assumptions:
             result.answer = "\n".join(res.assumptions) + "\n" + result.answer
-        result.answer = self.llm.guard.pseudonymizer.reveal(result.answer)
-        result.trace = [self.llm.guard.pseudonymizer.reveal(t) for t in self._trace]
+        regions = ((result.understood or {}).get("filters") or {}).get("region") or []
+        city = regions[0] if len(regions) == 1 else None
+        result.answer = self.llm.guard.pseudonymizer.reveal(result.answer, city)
+        result.trace = [self.llm.guard.pseudonymizer.reveal(t, city) for t in self._trace]
         result.steps = steps
         result.seconds = round(self.clock() - started, 2)
         result.cost_rub = round(self.llm.ledger.spent_question(qid), 4)
@@ -1276,6 +1331,22 @@ def served_model(provider: Provider) -> str:
 
 
 _INDEX: dict[tuple[str, float], Index] = {}
+
+
+_MANAGERS: dict[tuple[str, float], list[ManagerRef]] = {}
+
+
+def manager_index() -> list[ManagerRef]:
+    """Справочник менеджеров для поиска по фамилии; пересобирается вместе с clean.db."""
+    db = clean_db_path()
+    try:
+        key = (str(db), db.stat().st_mtime)
+    except OSError:
+        return []
+    if key not in _MANAGERS:
+        _MANAGERS.clear()
+        _MANAGERS[key] = load_managers(db)
+    return _MANAGERS[key]
 
 
 def entity_index() -> Index:

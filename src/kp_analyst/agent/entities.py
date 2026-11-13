@@ -217,6 +217,7 @@ class Resolution:
     question: str  # вопрос для модели: другое написание заменено точным названием
     assumptions: list[str]  # строки допущений — первыми в ответе
     clarify: str | None  # переспрос, если вариантов несколько
+    hint: str | None = None  # подсказка модели (тёзки среди менеджеров)
 
 
 def resolve(question: str, index: Index) -> Resolution:
@@ -241,3 +242,88 @@ def resolve(question: str, index: Index) -> Resolution:
             parts.append(f"«{m.raw}» — в данных несколько похожих: {'; '.join(opts)}{more}.")
         return Resolution(question, [], " ".join(parts) + " Уточните, какой имеется в виду.")
     return Resolution(q, assumptions, None)
+
+
+# --- менеджер по фамилии (П-13, D-57): человек кодов не знает -------------------------------------------------
+
+_SURNAME_LIKE = re.compile(
+    r"(?<![А-ЯЁа-яё])([А-ЯЁ][а-яё]+(?:ов|ев|ёв|ин|ын|ск|цк)(?:а|у|ой|ым|е|ом|ого|ой|ую|ая|ий|ой)?)(?![а-яё])"
+)
+
+
+def _surname_forms(surname: str) -> set[str]:
+    """Падежные формы фамилии обоих родов: «Петрова» ↔ «Петров», «Петровой», «Петрову»…"""
+    w = norm(surname)
+    base = w[:-1] if w.endswith("а") and w[-2:-1] in ("в", "н") else w
+    if base.endswith(("ский", "цкий")):
+        b = base[:-2]
+        return {b + e for e in ("ий", "ого", "ому", "им", "ом", "ая", "ой", "ую")}
+    if base.endswith("ская") or base.endswith("цкая"):
+        b = base[:-2]
+        return {b + e for e in ("ий", "ого", "ому", "им", "ом", "ая", "ой", "ую")}
+    return {base + e for e in ("", "а", "у", "ым", "е", "ом", "ой", "ых", "ы")}
+
+
+@dataclass(frozen=True)
+class ManagerRef:
+    code: str
+    fio: str
+    region: str
+    fire_date: str | None
+
+    def label(self) -> str:
+        parts = self.fio.split()
+        short = parts[0] + " " + "".join(p[0] + "." for p in parts[1:3]) if len(parts) > 1 else self.fio
+        fired = f", увольнение {self.fire_date}" if self.fire_date else ""
+        return f"{self.code} {short} ({self.region}{fired})"
+
+
+def load_managers(db: Path) -> list[ManagerRef]:
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT manager_code, fio, COALESCE(region, region_raw, ''), NULLIF(fire_date, '') FROM managers "
+            "WHERE fio <> '' ORDER BY manager_code"
+        ).fetchall()
+    finally:
+        conn.close()
+    return [ManagerRef(str(c), str(f).strip(), str(r), d) for c, f, r, d in rows]
+
+
+def resolve_manager(question: str, managers: list[ManagerRef], known_words: set[str]) -> Resolution:
+    """Фамилия менеджера в вопросе → ФИО (дальше его скрывает псевдонимизатор); тёзки — переспрос; фамилии нет
+    в справочнике, но есть похожие (фамилия или отчество от неё) — переспрос со списком, без вызова модели."""
+    q = question
+    for m in _SURNAME_LIKE.finditer(question):
+        word = m.group(1)
+        if norm(word) in known_words:
+            continue  # город, клиент, категория — не фамилия
+        hits = [r for r in managers if norm(word) in _surname_forms(r.fio.split()[0])]
+        if len(hits) == 1:
+            q = q.replace(word, hits[0].fio, 1)
+            continue
+        if len(hits) > 1:
+            # тёзки: решает модель по смыслу вопроса (отказ на запись — не переспрос); список — от кода
+            listed = "; ".join(r.label() for r in hits)
+            return Resolution(
+                question,
+                [],
+                None,
+                f"«{word}» — в справочнике несколько менеджеров: {listed}. Если вопросу нужен один из них — "
+                "переспроси, кого имели в виду, назвав их так же (код, фамилия, город).",
+            )
+        stem = norm(word)[:-1] if norm(word).endswith("а") else norm(word)
+        similar = [
+            r
+            for r in managers
+            if any(norm(p).startswith(stem) for p in r.fio.split()[1:])
+            or _distance(norm(r.fio.split()[0]), norm(word)) <= 1
+        ]
+        if similar:
+            listed = "; ".join(r.label() for r in similar)
+            return Resolution(
+                question,
+                [],
+                f"Менеджера с фамилией {word} в справочнике нет. Похожие: {listed}. Кого имели в виду?",
+            )
+    return Resolution(q, [], None)
