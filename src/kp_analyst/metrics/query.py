@@ -541,9 +541,8 @@ def _returns(
 
     Регион, клиент, менеджер и склад возврата — через его заказ.
     """
-    order_dims = [d for d in DIMENSIONS if d != "month"]
-    cols = ", ".join(f"MIN({DIMENSIONS[d]}) AS {d}" for d in order_dims)
-    sub = f"SELECT s.order_id, {cols} FROM sales s GROUP BY s.order_id"
+    # Срез возврата — через его заказ: «заказ есть в продажах с этим значением» (IN-подзапрос по индексу заказа).
+    # Прежний вариант — все измерения для всех строк продаж и соединение без индекса — стоил ~4–11 с (П-10, D-60).
     where, params = ["1 = 1"], []
     if month_from:
         where.append("r.month >= ?")
@@ -554,17 +553,22 @@ def _returns(
     period_where, period_params = list(where), list(params)
     filtered = False
     for dim, values in flt.items():
-        # категория возврата — по его товару, а не по заказу (в заказе несколько категорий)
-        col = "r.month" if dim == "month" else (RETURN_CATEGORY if dim == "category" else f"o.{dim}")
+        marks = ",".join("?" * len(values))
+        if dim == "month":
+            where.append(f"r.month IN ({marks})")
+        elif dim == "category":  # категория возврата — по его товару, а не по заказу
+            where.append(f"{RETURN_CATEGORY} IN ({marks})")
+        else:
+            where.append(f"r.order_id IN (SELECT s.order_id FROM sales s WHERE {DIMENSIONS[dim]} IN ({marks}))")
         filtered = filtered or dim != "month"
-        where.append(f"{col} IN ({','.join('?' * len(values))})")
         params.extend(values)
-    base = f"FROM returns r LEFT JOIN ({sub}) o ON o.order_id = r.order_id"
+    base = "FROM returns r"
     count, amount = conn.execute(
         f"SELECT COUNT(*), COALESCE(SUM(r.amount), 0) {base} WHERE {' AND '.join(where)}", params
     ).fetchone()
     un_count, un_amount = conn.execute(
-        f"SELECT COUNT(*), COALESCE(SUM(r.amount), 0) {base} WHERE {' AND '.join(period_where)} AND o.order_id IS NULL",
+        f"SELECT COUNT(*), COALESCE(SUM(r.amount), 0) {base} WHERE {' AND '.join(period_where)} "
+        "AND r.order_id NOT IN (SELECT order_id FROM sales WHERE order_id IS NOT NULL)",
         period_params,
     ).fetchone()
     reasons = conn.execute(

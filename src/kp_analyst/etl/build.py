@@ -105,6 +105,8 @@ CREATE TABLE plan (
 );
 CREATE TABLE build_meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX sales_month_region ON sales(month, region);
+CREATE INDEX sales_order ON sales(order_id);
+CREATE INDEX returns_month ON returns(month);
 CREATE VIEW v_revenue_lines AS SELECT * FROM sales WHERE in_revenue = 1;
 CREATE VIEW v_revenue_month_region AS
     SELECT month, COALESCE(region, '{UNKNOWN_REGION}') AS region,

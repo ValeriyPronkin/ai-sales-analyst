@@ -1138,11 +1138,16 @@ def data_last_date() -> str | None:
 
 
 def data_coverage() -> tuple[str | None, str | None]:
-    try:
-        cov = query("revenue").passport.data_coverage
-    except QueryError:
+    """Первый и последний месяц продаж — прямым запросом (полный расчёт выручки ради этого стоил ~2,7 с, П-10)."""
+    db = clean_db_path()
+    if not db.exists():
         return None, None
-    return cov["month_from"], cov["month_to"]
+    conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        row = conn.execute("SELECT MIN(month), MAX(month) FROM sales").fetchone()
+    finally:
+        conn.close()
+    return (row[0], row[1]) if row else (None, None)
 
 
 def _system_prompt(cov_from: str | None, cov_to: str | None) -> str:
