@@ -562,3 +562,10 @@ def test_quarter_with_year_or_absent_line() -> None:
     assert q3 is not None and q3.absent_line("2026-10-31") is None
     assert "Год не указан — считаю 2026-07..2026-09" in q3.hint()
     assert missing_years("Год не указан — считаю 2026-07..2026-09: 1,47 %.", q3) == ["2025-07..2025-09"]
+
+
+def test_range_number_takes_next_unit() -> None:
+    """D-65: «1,17 → 0,79 млн ₽», «1,47–1,18 млн» — первое число в млн; через запятую — нет (единица не очевидна)."""
+    src = [1_170_000.0, 790_000.0, 1_470_000.0, 1_180_000.0]
+    assert unverified_numbers("1,17 → 0,79 млн ₽; 1,47–1,18 млн ₽", src) == []
+    assert [n.raw for n in unverified_numbers("было 1,17, стало 0,79 млн", src)] == ["1,17"]
