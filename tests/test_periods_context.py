@@ -43,6 +43,16 @@ def test_relative_period_from_today(question: str, taken: tuple[str, str], line:
 
 def test_no_relative_phrase() -> None:
     assert relative_period("выручка Самары в марте", TODAY, *COV) is None
+    # база сравнения, не период вопроса (eval 13.11, O-06)
+    assert relative_period("Как третий квартал к прошлому году по каналам?", TODAY, *COV) is None
+    assert relative_period("выручка против прошлого месяца", TODAY, *COV) is None
+    assert relative_period("в сравнении с прошлым годом", TODAY, *COV) is None
+    from kp_analyst.agent.question import month_without_year
+
+    q3 = month_without_year("Как третий квартал к прошлому году по каналам?", *COV)
+    assert q3 is not None and (q3.chosen, q3.others) == ("2026-07..2026-09", ("2025-07..2025-09",))
+    p = relative_period("за прошлый месяц к позапрошлому месяцу", TODAY, *COV)
+    assert p is not None and p.month_to == "2026-10"
 
 
 @pytest.mark.parametrize(

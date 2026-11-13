@@ -138,7 +138,9 @@ def _months_in(coverage_from: str, coverage_to: str) -> list[str]:
 
 
 def month_without_year(question: str, coverage_from: str | None, coverage_to: str | None) -> MonthAssumption | None:
-    """Первый месяц, названный без года, если в вопросе год не назван вовсе."""
+    """Первый месяц, названный без года, если в вопросе год не назван вовсе («к прошлому году» — база сравнения,
+    а не год месяца)."""
+    question = _AS_BASE.sub(" ", question)
     if not coverage_from or not coverage_to or _YEAR_RE.search(question):
         return None
     m = _MONTH_RE.search(question)
@@ -176,6 +178,7 @@ def _quarter_number(m: re.Match[str]) -> int:
 def quarter_without_year(question: str, coverage_from: str | None, coverage_to: str | None) -> MonthAssumption | None:
     """Квартал без года — как месяц (D-31, D-47): последний квартал, целиком лежащий в данных; если этот квартал
     в последнем году данных не закончился в выгрузке — отметка absent (строку о нём пишет код)."""
+    question = _AS_BASE.sub(" ", question)
     if not coverage_from or not coverage_to or _YEAR_RE.search(question):
         return None
     m = _QUARTER_RE.search(question)
@@ -322,6 +325,13 @@ _REL_YEAR = re.compile(
 _REL_QUARTER = re.compile(r"(?<![а-яё])(позапрошл|прошл|прошедш|предыдущ|эт|текущ)\w*\s+квартал\w*", re.IGNORECASE)
 
 
+_AS_BASE = re.compile(
+    r"(?<![а-яё])(?:к|против|относительно|по\s+сравнению\s+с|в\s+сравнении\s+с|с|со)\s+"
+    r"(?:позапрошл|прошл|прошедш|предыдущ)\w*\s+(?:год|месяц|квартал)\w*",
+    re.IGNORECASE,
+)
+
+
 def _shift_month(ym: str, n: int) -> str:
     y, m = int(ym[:4]), int(ym[5:7]) - 1 + n
     return f"{y + m // 12:04d}-{m % 12 + 1:02d}"
@@ -372,6 +382,8 @@ def relative_period(
     """Относительный период вопроса → месяцы. Нет в данных — последний доступный такой же длины (с оговоркой)."""
     if not coverage_from or not coverage_to:
         return None
+    # «к прошлому году», «против прошлого месяца», «по сравнению с …» — база сравнения, а не период вопроса
+    question = _AS_BASE.sub(" ", question)
     now = today[:7]
     m = _REL_MONTH.search(question)
     if m:
