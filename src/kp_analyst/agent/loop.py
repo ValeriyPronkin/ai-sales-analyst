@@ -34,6 +34,7 @@ from kp_analyst.detectors.gaps import PREFIX as GAP_PREFIX
 from kp_analyst.etl.catalog import load_catalog, render
 from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, MockProvider, RawDataError, Usage
+from kp_analyst.metrics.clients import CLIENT_DIMS, ClientsResult, count_clients
 from kp_analyst.metrics.compare import CompareResult, compare
 from kp_analyst.metrics.plan_fact import PLAN_DIMS, PlanFactResult, plan_fact
 from kp_analyst.metrics.query import (
@@ -52,6 +53,7 @@ DEADLINE_S = 120.0  # D-23: жёсткий потолок на вопрос
 TOOL_NAME = "query_revenue"
 COMPARE_TOOL = "compare_revenue"
 PLAN_TOOL = "plan_fact"
+CLIENTS_TOOL = "count_clients"
 
 _DIM_LIST = list(DIMENSIONS)
 _FILTER_VALUE = {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
@@ -154,11 +156,13 @@ TOOLS: list[dict[str, Any]] = [
                     "by": {
                         "type": "string",
                         "enum": [*PLAN_DIMS, "total"],
-                        "description": "Разбивка: region — по регионам (по умолчанию), total — только итог.",
+                        "description": (
+                            "Разбивка: region — по регионам (по умолчанию), category — по категориям, total — итог."
+                        ),
                     },
                     "filters": {
                         "type": "object",
-                        "description": "Срез: region → значение или список.",
+                        "description": "Срез: region и/или category → значение или список.",
                         "properties": {d: _FILTER_VALUE for d in PLAN_DIMS},
                         "additionalProperties": False,
                     },
@@ -169,8 +173,37 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": CLIENTS_TOOL,
+            "description": (
+                "Сколько клиентов — по нескольким определениям сразу: по признаку активности в CRM (crm.active), "
+                "покупали за последние N месяцев данных (windows: из CRM, уникальных по ИНН, коды вне CRM), "
+                "расхождения признака с покупками (mismatch) и проблемы данных (caveats). Для вопросов «сколько "
+                "клиентов», «сколько активных клиентов», «клиентская база»."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filters": {
+                        "type": "object",
+                        "description": "Срез по карточке клиента: region, channel → значение или список.",
+                        "properties": {d: _FILTER_VALUE for d in CLIENT_DIMS},
+                        "additionalProperties": False,
+                    },
+                    "windows": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Окна «покупал за N месяцев», по умолчанию [3, 12].",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
-TOOL_NAMES = {TOOL_NAME, COMPARE_TOOL, PLAN_TOOL}
+TOOL_NAMES = {TOOL_NAME, COMPARE_TOOL, PLAN_TOOL, CLIENTS_TOOL}
 
 SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьютора. Отвечаешь руководителям филиалов по-русски, коротко и по делу.
 
@@ -197,7 +230,9 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 ничего не изменено.
 6. Месяцы — в формате ГГГГ-ММ. Если месяц в вопросе без года, возьми последний такой месяц в данных и назови допущение.
 7. Возвраты (поле returns, returns_a/returns_b) не вычтены из выручки: если поле есть, назови их сумму за тот же \
-период и срез одной строкой; если поля нет — о возвратах не пиши.
+период и срез одной строкой; если поля нет — о возвратах не пиши. «Процент/доля возвратов» — returns.pct_of_revenue \
+(возвраты по дате возврата к выручке того же периода и среза) — назови базу. Коды причин (by_reason) называй \
+кодами как есть: их расшифровки в выгрузке нет.
 8. Первая строка ответа — «Понял как: <город или срез>, <период>, <показатель>». Если по вопросу нельзя понять, \
 что считать, — переспроси, не гадай.
 9. Если дан контекст прошлого вопроса, а новый вопрос — уточнение («а по Казани?», «а в марте?»), меняй только \
@@ -217,7 +252,10 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 «их» — это клиенты когорты. Если cohort нет, «её/его» относится к focus из контекста.
 14. План и его выполнение — только plan_fact; сам план с фактом не сопоставляй. Если в результате есть versions \
 (несколько версий плана) — назови, какую версию взял (effective) и почему, и одной строкой выполнение по другой \
-версии (pct_if_used). Версии не складывай. «Не выполнили» — группы с met = false.
+версии (pct_if_used). Версии не складывай. «Не выполнили» — группы с met = false. \
+15. «Сколько клиентов / активных клиентов» — count_clients. Однозначного числа нет: назови одно число с явным \
+определением, остальные определения — по строке, и проблемы данных из caveats и mismatch (разнобой признака, \
+дубли по ИНН, расхождение признака с покупками).
 
 Регионы в данных: {regions}. Данные покрывают месяцы {coverage}.
 
@@ -374,7 +412,13 @@ def tool_payload(result: QueryResult) -> dict[str, Any]:
         "data_coverage": p.data_coverage,
         "caveats": p.caveats,
         **(
-            {"returns": {k: p.returns[k] for k in ("amount", "count", "basis", "note") if k in p.returns}}
+            {
+                "returns": {
+                    k: p.returns[k]
+                    for k in ("amount", "count", "pct_of_revenue", "by_reason", "basis", "note")
+                    if k in p.returns
+                }
+            }
             if p.returns.get("amount") is not None
             else {}  # для когорты возвраты не считаются (D-38) — поля нет, чтобы модель не писала «не заполнены»
         ),
@@ -501,13 +545,17 @@ _BY_TEXT = {
     "month": "месяцам",
     "region": "регионам",
     "warehouse": "складам",
+    "category": "категориям",
+    "channel": "каналам",
     "client": "клиентам",
     "manager": "менеджерам",
     "crm_manager": "менеджерам в CRM",
 }
-METRIC_TEXT = {"revenue": "выручка", "plan_fact": "выполнение плана"}
+METRIC_TEXT = {"revenue": "выручка", "plan_fact": "выполнение плана", "clients": "число клиентов"}
 _FILTER_TEXT = {
     "warehouse": "склад",
+    "category": "категория",
+    "channel": "канал",
     "client": "клиент",
     "manager": "менеджер",
     "crm_manager": "менеджер в CRM",
@@ -535,6 +583,8 @@ def trace_line(passport: dict[str, Any]) -> str:
     total = passport.get("total")
     rub = f"{total:,.2f}".replace(",", " ").replace(".", ",") if isinstance(total, int | float) else "—"
     label = "в среднем за месяц" if passport.get("total_per_month") else ""
+    if passport.get("metric") == "clients":
+        return f"{what} → активных по признаку CRM: {passport.get('total')}"
     if passport.get("metric") == "plan_fact":
         plan = passport.get("plan")
         prub = f"{plan:,.2f}".replace(",", " ").replace(".", ",") if isinstance(plan, int | float) else "—"
@@ -725,6 +775,16 @@ def run_plan_fact(arguments: str | dict[str, Any] | None) -> PlanFactResult:
         month_from=args.get("month_from") or None,
         month_to=args.get("month_to") or None,
     )
+
+
+def run_clients(arguments: str | dict[str, Any] | None) -> ClientsResult:
+    args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    if not isinstance(args, dict):
+        raise QueryError("аргументы инструмента — объект")
+    unknown = set(args) - {"filters", "windows"}
+    if unknown:
+        raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
+    return count_clients(filters=args.get("filters") or None, windows=args.get("windows") or None)
 
 
 def plan_passport_empty(pf: PlanFactResult) -> dict[str, Any]:
@@ -951,7 +1011,24 @@ class Agent:
         if name not in TOOL_NAMES:
             return {"error": f"нет инструмента {name!r}; есть {', '.join(sorted(TOOL_NAMES))}"}
         try:
-            if name == PLAN_TOOL:
+            if name == CLIENTS_TOOL:
+                cr = run_clients(fn.get("arguments"))
+                payload = {"tool": CLIENTS_TOOL, **cr.payload()}
+                hp = (
+                    {**cr.passport, "outcome": cr.outcome}
+                    if cr.passport
+                    else {
+                        "metric": "clients",
+                        "outcome": cr.outcome,
+                        "filters": cr.filters,
+                        "by": [],
+                        "period": {},
+                        "caveats": cr.caveats,
+                    }
+                )
+                passports.append(hp)
+                self._trace.append(trace_line(hp))
+            elif name == PLAN_TOOL:
                 pf = run_plan_fact(fn.get("arguments"))
                 payload = {"tool": PLAN_TOOL, **pf.payload()}
                 hp = {**pf.passport, "outcome": pf.outcome} if pf.passport else plan_passport_empty(pf)

@@ -30,6 +30,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 from collections import Counter, defaultdict
@@ -73,11 +74,12 @@ CREATE TABLE sales (
     qty REAL, unit TEXT, price REAL, amount REAL, discount_pct REAL, warehouse TEXT, status INTEGER,
     status_class TEXT, in_revenue INTEGER, manager_code TEXT, region TEXT, source TEXT, scale_note TEXT,
     dup_dropped INTEGER, dup_amount REAL, dup_conflict INTEGER, date_dmy INTEGER,
-    qty_norm REAL, unit_norm TEXT, price_norm REAL, discount_norm REAL
+    qty_norm REAL, unit_norm TEXT, price_norm REAL, discount_norm REAL, category TEXT, channel TEXT
 );
 CREATE TABLE clients (
     client_id INTEGER PRIMARY KEY, client_name TEXT, channel_raw TEXT, region_raw TEXT, region TEXT,
-    manager_code TEXT, segment TEXT, created_at TEXT, is_active_raw TEXT, source TEXT
+    manager_code TEXT, segment TEXT, created_at TEXT, is_active_raw TEXT, source TEXT,
+    channel TEXT, is_active INTEGER, is_test INTEGER, inn_key TEXT
 );
 CREATE TABLE managers (
     manager_code TEXT PRIMARY KEY, fio TEXT, region_raw TEXT, region TEXT, hire_date TEXT, fire_date TEXT,
@@ -85,7 +87,7 @@ CREATE TABLE managers (
 );
 CREATE TABLE products (
     product_id INTEGER PRIMARY KEY, article TEXT, name TEXT, category TEXT, brand TEXT, unit TEXT,
-    weight REAL, pack_qty INTEGER, base_price REAL, is_active INTEGER, source TEXT
+    weight REAL, pack_qty INTEGER, base_price REAL, is_active INTEGER, source TEXT, category_raw TEXT
 );
 CREATE TABLE returns (
     return_id TEXT PRIMARY KEY, return_date TEXT, month TEXT, order_id TEXT, product_id INTEGER, qty REAL,
@@ -227,6 +229,35 @@ def _sales_payload(row: sqlite3.Row, date_iso: str | None) -> tuple[Any, ...]:
     return tuple(date_iso if c == "order_date" else row[c] for c in SALES_COLS)
 
 
+def _vocab_findings(findings: Findings, dicts: Dictionaries, products: Any, clients: Any) -> None:
+    """Категория, канал, признак активности не из словаря — находка `unknown_value` с подсказкой (I-05, I-09)."""
+    checks = (
+        ("products.category", products, "category", dicts.category, dicts.categories),
+        ("clients.channel", clients, "channel", dicts.channel, dicts.channels),
+        ("clients.is_active", clients, "is_active", dicts.flag, None),
+    )
+    for field_name, items, key, lookup, table in checks:
+        if table is not None and not table:
+            continue  # словаря нет — незнакомое не определить
+        if table is None and not dicts.flags:
+            continue
+        unknown: Counter[str] = Counter()
+        for item in items:
+            raw = item.get(key)
+            if raw is not None and str(raw).strip() and lookup(raw) is None:
+                unknown[str(raw)] += 1
+        for raw, n in sorted(unknown.items()):
+            hint = suggest(raw, table) if table else None
+            findings.add_many(
+                "unknown_value",
+                n,
+                0.0,
+                field_name=field_name,
+                value=raw,
+                note=f"похоже на: {hint}" if hint else "похожего в словаре нет",
+            )
+
+
 def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> BuildReport:
     if not sources:
         raise ValueError("нужен хотя бы один источник")
@@ -335,6 +366,23 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
         c["region_norm"] = dicts.region(c.get("region"))
     for m in managers.values():
         m["region_norm"] = dicts.region(m.get("region"))
+    # Категория, канал, признак активности (I-09): через словари; незнакомое — находка с подсказкой (D-7)
+    for p in products.values():
+        p["category_norm"] = dicts.category(p.get("category"))
+    for c in clients.values():
+        c["channel_norm"] = dicts.channel(c.get("channel"))
+        c["active_norm"] = dicts.flag(c.get("is_active"))
+        inn = re.sub(r"\D", "", str(c.get("inn") or ""))
+        # ИНН в clean.db не копируется (ПДн); ключ нужен только чтобы считать карточки-дубли одного покупателя
+        c["inn_key"] = hashlib.sha256(inn.encode()).hexdigest()[:16] if inn else None
+    _vocab_findings(findings, dicts, products.values(), clients.values())
+    # Тестовый клиент: есть заказы, и все они в тестовом статусе (D-20) — в счёт клиентов не входит
+    statuses: dict[int, set[str]] = defaultdict(set)
+    for _p, rec in sales.values():
+        if rec["client_id"] is not None:
+            statuses[int(rec["client_id"])].add(dicts.status.classify(rec["status"])[0])
+    for cid, c in clients.items():
+        c["is_test"] = int(statuses.get(cid) == {"test"})
 
     # Масштаб цены (I-02): до выручки, чтобы итоги считались по исправленным суммам
     for ev in detect_and_fix(rec for _p, rec in sales.values()):
@@ -419,6 +467,7 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
             )
         client = clients.get(int(s["client_id"])) if s["client_id"] is not None else None
         region = client["region_norm"] if client else None
+        product = (products.get(int(s["product_id"])) if s["product_id"] is not None else None) or {}
         if in_revenue:
             if client is None:
                 findings.add(
@@ -495,6 +544,8 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                 s.get("unit_norm", s["unit"]),
                 s.get("price_norm", s["price"]),
                 s.get("discount_norm", s["discount_pct"]),
+                product.get("category_norm"),
+                client.get("channel_norm") if client else None,
             )
         )
 
@@ -520,9 +571,9 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
     db = sqlite3.connect(tmp)
     try:
         db.executescript(SCHEMA)
-        db.executemany(f"INSERT INTO sales VALUES ({','.join('?' * 27)})", sales_rows)
+        db.executemany(f"INSERT INTO sales VALUES ({','.join('?' * 29)})", sales_rows)
         db.executemany(
-            "INSERT INTO clients VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO clients VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 (
                     c["client_id"],
@@ -535,6 +586,10 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                     c.get("created_at"),
                     c.get("is_active"),
                     c["source"],
+                    c["channel_norm"],
+                    None if c["active_norm"] is None else int(c["active_norm"]),
+                    c["is_test"],
+                    c["inn_key"],
                 )
                 for c in clients.values()
             ],
@@ -555,13 +610,13 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
             ],
         )
         db.executemany(
-            "INSERT INTO products VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO products VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 (
                     p["product_id"],
                     p.get("article"),
                     p.get("name"),
-                    p.get("category"),
+                    p["category_norm"],
                     p.get("brand"),
                     p.get("unit"),
                     p.get("weight"),
@@ -569,6 +624,7 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                     p.get("base_price"),
                     p.get("is_active"),
                     p["source"],
+                    p.get("category"),
                 )
                 for p in products.values()
             ],

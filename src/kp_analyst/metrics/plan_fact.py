@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -24,7 +23,7 @@ from kp_analyst.metrics.query import (
     query,
 )
 
-PLAN_DIMS: tuple[str, ...] = ("region",)  # категории — с измерением «категория» в выручке (I-09)
+PLAN_DIMS: tuple[str, ...] = ("region", "category")
 FORMULA = (
     "Выполнение = факт / план × 100 %. Факт — выручка по тем же правилам, что и везде, за месяцы, на которые "
     "есть план. План — из файла плана, сумма переведена в рубли по единице из заголовка файла; если у месяца "
@@ -50,8 +49,10 @@ class PlanFactResult:
     passport: dict[str, Any] = field(default_factory=dict)
 
     def payload(self) -> dict[str, Any]:
+        """Что уходит в LLM. Комментарий версии — свободный текст из файла заказчика: только в паспорте человеку."""
         out = asdict(self)
         out.pop("passport")
+        out["versions"] = [{k: v for k, v in x.items() if k != "comment"} for x in out["versions"]]
         out["formula"] = FORMULA
         return out
 
@@ -292,7 +293,3 @@ def _versions(conn: sqlite3.Connection, pw: str, pp: list[Any]) -> list[dict[str
                 }
             )
     return out
-
-
-def payload_json(r: PlanFactResult) -> str:
-    return json.dumps(r.payload(), ensure_ascii=False)

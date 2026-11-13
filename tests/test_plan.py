@@ -14,6 +14,7 @@ from kp_analyst.agent.loop import PLAN_TOOL
 from kp_analyst.etl.build import build
 from kp_analyst.etl.normalize import PlanColumns, norm_key
 from kp_analyst.etl.plan import read_plan, version_key
+from kp_analyst.llm.guard import _check_tool_payload
 from kp_analyst.metrics.plan_fact import plan_fact
 from kp_analyst.metrics.query import QueryError
 from test_agent import make_agent, scripted, text, tool_call
@@ -127,6 +128,9 @@ def test_plan_fact_versions_not_summed(plan_db: Path) -> None:
     assert (v["v1"]["plan"], v["v1"]["total_plan_if_used"], v["v1"]["pct_if_used"]) == (600.0, 600.0, 83.3)
     assert (v["v2"]["plan"], v["v2"]["total_plan_if_used"], v["v2"]["pct_if_used"]) == (250.0, 450.0, 111.1)
     assert all(x["total_plan_if_used"] != 850.0 for x in r.versions)  # v1 + v2 не складываются
+    # комментарий версии — текст заказчика: человеку в паспорте, в LLM — нет (guard его не пропустит)
+    assert v["v2"]["comment"] == "корректировка" and "comment" not in json.dumps(r.payload())
+    _check_tool_payload({"tool": "plan_fact", **r.payload()})  # guard пропускает (на eval 13.11 O-12 был error)
 
 
 def test_plan_fact_outcomes(plan_db: Path) -> None:

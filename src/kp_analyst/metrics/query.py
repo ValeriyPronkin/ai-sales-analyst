@@ -20,6 +20,10 @@ from kp_analyst.etl.build import DEFAULT_OUT, UNKNOWN_REGION
 from kp_analyst.etl.normalize import load_dictionaries
 
 CLIENT_PREFIX = "client#"
+UNKNOWN_CATEGORY = "не определена"
+RETURN_CATEGORY = (
+    f"COALESCE((SELECT p.category FROM products p WHERE p.product_id = r.product_id), '{UNKNOWN_CATEGORY}')"
+)
 MANAGER_PREFIX = "manager#"
 OTHER_GROUP = "прочие"
 MAX_LIMIT = 50
@@ -31,6 +35,9 @@ DIMENSIONS: dict[str, str] = {
     "month": "s.month",
     "region": f"COALESCE(s.region, '{UNKNOWN_REGION}')",
     "warehouse": "s.warehouse",
+    # категория товара и канал клиента — после словарей (I-09, D-49); вне словаря — «не определена/не определён»
+    "category": f"COALESCE(s.category, '{UNKNOWN_CATEGORY}')",
+    "channel": f"COALESCE(s.channel, '{UNKNOWN_REGION}')",
     "client": f"'{CLIENT_PREFIX}' || s.client_id",
     "manager": f"'{MANAGER_PREFIX}' || COALESCE(s.manager_code, '?')",
     # за кем клиент записан в CRM сейчас (может отличаться от менеджера продажи, D-38)
@@ -354,6 +361,9 @@ def query(
         caveats = caveats_pre + caveats
         caveats += _caveats(conn, where_sql, params, month_from, month_to, cov_min, cov_max, total, flt)
         returns = _returns(conn, flt, month_from, month_to)
+        if total > 0 and returns["amount"]:
+            # доля возвратов к выручке того же среза и периода — считает код (I-09, D-49)
+            returns["pct_of_revenue"] = round(returns["amount"] / total * 100, 2)
         if coh:
             # возвраты не привязаны к когорте — сумма по срезу без неё ввела бы в заблуждение (D-38)
             returns = {
@@ -522,7 +532,8 @@ def _returns(
     period_where, period_params = list(where), list(params)
     filtered = False
     for dim, values in flt.items():
-        col = "r.month" if dim == "month" else f"o.{dim}"
+        # категория возврата — по его товару, а не по заказу (в заказе несколько категорий)
+        col = "r.month" if dim == "month" else (RETURN_CATEGORY if dim == "category" else f"o.{dim}")
         filtered = filtered or dim != "month"
         where.append(f"{col} IN ({','.join('?' * len(values))})")
         params.extend(values)
@@ -534,9 +545,15 @@ def _returns(
         f"SELECT COUNT(*), COALESCE(SUM(r.amount), 0) {base} WHERE {' AND '.join(period_where)} AND o.order_id IS NULL",
         period_params,
     ).fetchone()
+    reasons = conn.execute(
+        f"SELECT COALESCE(r.reason_code, ''), COUNT(*), COALESCE(SUM(r.amount), 0) {base} "
+        f"WHERE {' AND '.join(where)} GROUP BY 1 ORDER BY 3 DESC LIMIT 10",
+        params,
+    ).fetchall()
     return {
         "amount": round(float(amount), 2),
         "count": int(count),
+        "by_reason": [{"code": c or "пусто", "count": int(n), "amount": round(float(a), 2)} for c, n, a in reasons],
         "basis": "по дате возврата",
         "note": "не вычтены из выручки",
         "filtered": filtered,

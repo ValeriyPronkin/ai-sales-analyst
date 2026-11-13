@@ -221,3 +221,41 @@ def test_plan_fact_on_real_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert round(aug.plan / 1000, 1) == 30334.0 and aug.pct == 104.2
     sep = plan_fact(by=None, month_from="2026-09", month_to="2026-09")
     assert sep.pct == 114.0 and {v["version"]: v["pct_if_used"] for v in sep.versions} == {"v1": 104.9, "v2": 114.0}
+
+
+def test_i09_metrics_on_real_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """I-09: категории и каналы сведены словарями, доля возвратов, клиенты по определениям (эталоны eval
+    O-04, O-05, O-06, O-14). Код не знает ни категорий, ни каналов, ни клиентов (D-11)."""
+    from kp_analyst.metrics.clients import count_clients
+    from kp_analyst.metrics.query import query
+
+    out = tmp_path / "clean.db"
+    build([DEFAULT_SOURCE], out, load_dictionaries())
+    monkeypatch.setenv("KP_CLEAN_DB", str(out))
+    cats = query("revenue", by=["category"], month_from="2026-01", month_to="2026-10")
+    assert [(r["category"], round(r["revenue"] / 1e6, 1)) for r in cats.rows[:3]] == [
+        ("Чай, кофе", 84.9),
+        ("Масло, соусы", 62.5),
+        ("Крупа, мука", 44.8),
+    ]
+    q25 = query("revenue", by=["channel"], month_from="2025-07", month_to="2025-09")
+    q26 = query("revenue", by=["channel"], month_from="2026-07", month_to="2026-09")
+    named = {r["channel"] for r in q26.rows} - {"не определён"}
+    assert named == {"HoReCa", "Опт", "Розница", "Сети"}
+    assert round(next(r["revenue"] for r in q25.rows if r["channel"] == "Сети") / 1e6, 2) == 15.26
+    assert q26.passport.returns["pct_of_revenue"] == 1.47
+    c = count_clients()
+    assert (c.crm["active"], c.crm["flag_spellings"], c.crm["unspecified"], c.crm["inn_with_several_cards"]) == (
+        1460,
+        7,
+        46,
+        48,
+    )
+    w3, w12 = c.windows
+    assert (w3["buyers_in_crm"], w3["buyers_not_in_crm"], w3["buyers_unique_inn"], w12["buyers_in_crm"]) == (
+        1284,
+        15,
+        1257,
+        1479,
+    )
+    assert c.mismatch["active_in_crm_without_purchases"] == 182 and c.mismatch["inactive_in_crm_with_purchases"] == 5
