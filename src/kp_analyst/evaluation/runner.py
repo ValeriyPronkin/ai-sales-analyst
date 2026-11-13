@@ -455,7 +455,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"нет кейсов {args.only} в {args.cases}", file=sys.stderr)
             return 2
     agent = build_agent(args.provider)
-    run_id = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    # провайдер в id прогона: параллельные прогоны на разных моделях не делят ни файл отчёта, ни id вопросов
+    # (по id вопроса считается его расход и лимит на вопрос, I-20)
+    run_id = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ") + f"-{agent.llm.provider_cfg.name}"
     results = []
     for case in cases:  # по одному, с печатью сразу: длинный прогон видно по ходу
         r = run_case(case, lambda q, qid, ctx: agent.ask(q, question_id=qid, context=ctx), run_id)

@@ -11,6 +11,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -166,6 +167,38 @@ def to_gigachat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | No
     return body
 
 
+# кавычка в текстовом вызове; бывает без «>» («<|superquote|]» — закрывающая скобка массива остаётся своей)
+_SUPERQUOTE = re.compile(r"<\|superquote\|>?")
+# вызов — с начала строки; до него модель бывает пишет свою строку «Понял как: …»
+_TEXT_CALL = re.compile(r"^[ \t]*([A-Za-z_][\w]*)\(\s*(\{.*\})\s*\)", re.S | re.M)
+
+
+def text_function_call(content: str | None, tools: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """Вызов функции, который младшая модель GigaChat вернула текстом: «query_revenue({<|superquote|>by…})».
+
+    Это тот же вызов в другом виде, не ответ: всё, что модель дописала после него, — догадка без данных, её не
+    берём. Распознаётся только вызов известного инструмента с разбираемыми аргументами; иначе — обычный текст.
+    """
+    if not content or not tools or "(" not in content:
+        return None
+    m = _TEXT_CALL.search(_SUPERQUOTE.sub('"', content))
+    if not m:
+        return None
+    names = {str((t.get("function") or t).get("name")) for t in tools}
+    if m.group(1) not in names:
+        return None
+    raw = m.group(2)
+    for end in range(len(raw), 0, -1):  # самый длинный разбираемый JSON-объект с начала
+        if raw[end - 1] != "}":
+            continue
+        try:
+            args = json.loads(raw[:end])
+        except json.JSONDecodeError:
+            continue
+        return {"name": m.group(1), "arguments": args} if isinstance(args, dict) else None
+    return None
+
+
 class GigaChatProvider:
     """GigaChat (D-14): токен по OAuth (ключ авторизации из окружения), TLS с сертификатом Минцифры из конфига.
 
@@ -231,7 +264,7 @@ class GigaChatProvider:
         data = resp.json()
         msg = data["choices"][0]["message"]
         calls = []
-        fc = msg.get("function_call")
+        fc = msg.get("function_call") or text_function_call(msg.get("content"), tools)
         if fc:
             args = fc.get("arguments")
             calls.append(

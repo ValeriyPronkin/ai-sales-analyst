@@ -165,3 +165,28 @@ def test_answer_on_same_line_as_models_understood_kept() -> None:
     out = with_understood_line("Понял как: Казань, март 2026, выручка. 8,43 млн ₽.", "Понял как: код")
     assert out == "Понял как: код\n\n8,43 млн ₽."
     assert with_understood_line("Понял как: Казань, март 2026\n\n8,43 млн ₽.", "Понял как: код").endswith("8,43 млн ₽.")
+
+
+def test_text_form_function_call_is_a_call_not_an_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    # GigaChat-2 иногда пишет вызов текстом, с битым токеном кавычки, и дописывает выдуманное число
+    leaked = (
+        "Понял как: Самара, март 2026, выручка\n\n"
+        "query_revenue(\n {\n <|superquote|>filters<|superquote|>: {<|superquote|>region<|superquote|>: "
+        "[<|superquote|>Самара<|superquote|]},\n <|superquote|>month_from<|superquote|>: "
+        "<|superquote|>2026-03<|superquote|>\n} )\n\nВ Самаре 12,34 млн рублей."
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/oauth"):
+            return _auth_ok()
+        return httpx.Response(200, json={"choices": [{"message": {"content": leaked}}], "usage": {}})
+
+    prov, _ = _provider(monkeypatch, handler)
+    resp = prov.chat([{"role": "user", "content": "x"}], TOOLS, 100)
+    assert resp.content is None  # догадка после вызова в ответ не идёт
+    assert json.loads(resp.tool_calls[0]["function"]["arguments"]) == {
+        "filters": {"region": ["Самара"]},
+        "month_from": "2026-03",
+    }
+    # неизвестная функция или обычный текст со скобками — это текст
+    assert prov.chat([{"role": "user", "content": "x"}], [], 100).tool_calls == []
