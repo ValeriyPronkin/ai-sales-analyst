@@ -35,6 +35,7 @@ from kp_analyst.etl.catalog import load_catalog, render
 from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, MockProvider, RawDataError, Usage
 from kp_analyst.metrics.compare import CompareResult, compare
+from kp_analyst.metrics.plan_fact import PLAN_DIMS, PlanFactResult, plan_fact
 from kp_analyst.metrics.query import (
     DIMENSIONS,
     FIRED_PREFIX,
@@ -50,6 +51,7 @@ MAX_STEPS = 6
 DEADLINE_S = 120.0  # D-23: жёсткий потолок на вопрос
 TOOL_NAME = "query_revenue"
 COMPARE_TOOL = "compare_revenue"
+PLAN_TOOL = "plan_fact"
 
 _DIM_LIST = list(DIMENSIONS)
 _FILTER_VALUE = {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
@@ -136,8 +138,39 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": PLAN_TOOL,
+            "description": (
+                "Выполнение плана продаж: план и факт (руб.) за месяцы, на которые есть план, выполнение в % "
+                "(pct), отклонение (diff), выполнен ли (met) — по регионам или итогом. Если у месяца несколько "
+                "версий плана — versions: сумма каждой и выполнение, если бы действовала она (pct_if_used). "
+                "Для вопросов «выполнили ли план», «кто не выполнил план», «план-факт»."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "by": {
+                        "type": "string",
+                        "enum": [*PLAN_DIMS, "total"],
+                        "description": "Разбивка: region — по регионам (по умолчанию), total — только итог.",
+                    },
+                    "filters": {
+                        "type": "object",
+                        "description": "Срез: region → значение или список.",
+                        "properties": {d: _FILTER_VALUE for d in PLAN_DIMS},
+                        "additionalProperties": False,
+                    },
+                    "month_from": {"type": "string", "description": "Первый месяц, ГГГГ-ММ, включительно."},
+                    "month_to": {"type": "string", "description": "Последний месяц, ГГГГ-ММ, включительно."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
-TOOL_NAMES = {TOOL_NAME, COMPARE_TOOL}
+TOOL_NAMES = {TOOL_NAME, COMPARE_TOOL, PLAN_TOOL}
 
 SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьютора. Отвечаешь руководителям филиалов по-русски, коротко и по делу.
 
@@ -153,7 +186,8 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 Не пиши, что оговорка «не влияет» на итог: по данным это не проверить.
 4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…). Род менеджера не известен — \
 строй фразы без рода: «manager#M1 — увольнение 2026-05-29», «у manager#M1 выручка 0», а не «уволен/уволена».
-5. Считаешь только то, что дают инструменты: выручку, её сравнение по периодам и срезам, возвраты. Если вопрос о \
+5. Считаешь только то, что дают инструменты: выручку, её сравнение по периодам и срезам, возвраты, выполнение \
+плана. Если вопрос о \
 другом показателе — сверься со списком «Что есть в выгрузке» ниже. Нужные поля там есть, а инструмента нет — \
 скажи «этот показатель я пока не считаю», назови поля выгрузки, из которых он считается, и что можешь посчитать \
 сейчас. «В данных нет» говори, только когда нужного поля в выгрузке действительно нет, и назови, чего не хватает. \
@@ -181,6 +215,9 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 через него в периоде; «ушли» — нет покупок у когорты в следующем периоде. Если в контексте есть cohort — \
 продолжай с ней (те же cohort и периоды) во всех вызовах, пока вопрос явно не меняет срез: «из ушедших», «они», \
 «их» — это клиенты когорты. Если cohort нет, «её/его» относится к focus из контекста.
+14. План и его выполнение — только plan_fact; сам план с фактом не сопоставляй. Если в результате есть versions \
+(несколько версий плана) — назови, какую версию взял (effective) и почему, и одной строкой выполнение по другой \
+версии (pct_if_used). Версии не складывай. «Не выполнили» — группы с met = false.
 
 Регионы в данных: {regions}. Данные покрывают месяцы {coverage}.
 
@@ -468,6 +505,7 @@ _BY_TEXT = {
     "manager": "менеджерам",
     "crm_manager": "менеджерам в CRM",
 }
+METRIC_TEXT = {"revenue": "выручка", "plan_fact": "выполнение плана"}
 _FILTER_TEXT = {
     "warehouse": "склад",
     "client": "клиент",
@@ -497,6 +535,10 @@ def trace_line(passport: dict[str, Any]) -> str:
     total = passport.get("total")
     rub = f"{total:,.2f}".replace(",", " ").replace(".", ",") if isinstance(total, int | float) else "—"
     label = "в среднем за месяц" if passport.get("total_per_month") else ""
+    if passport.get("metric") == "plan_fact":
+        plan = passport.get("plan")
+        prub = f"{plan:,.2f}".replace(",", " ").replace(".", ",") if isinstance(plan, int | float) else "—"
+        return f"{what} → факт {rub} ₽ из плана {prub} ₽ ({str(passport.get('pct')).replace('.', ',')} %)"
     if passport.get("metric") == "revenue_change":
         return f"{what} → изменение {rub} ₽" + (f" ({label})" if label else "")
     return f"{what} → {rub} ₽"
@@ -534,7 +576,8 @@ def understood_text(u: dict[str, Any]) -> str:
         parts.append(f"с {_month_text(mf)}" if mf else f"по {_month_text(mt or '')}")
     else:
         parts.append("весь период данных")
-    metric = "выручка" + (f" по {', '.join(_BY_TEXT.get(b, b) for b in u['by'])}" if u.get("by") else "")
+    label = METRIC_TEXT.get(str(u.get("metric") or "revenue"), "выручка")
+    metric = label + (f" по {', '.join(_BY_TEXT.get(b, b) for b in u['by'])}" if u.get("by") else "")
     parts.append(metric)
     return "Понял как: " + ", ".join(parts)
 
@@ -665,6 +708,35 @@ def compare_payload(r: CompareResult) -> dict[str, Any]:
             if r.a.passport.returns.get("amount") is not None
             else {}
         ),
+    }
+
+
+def run_plan_fact(arguments: str | dict[str, Any] | None) -> PlanFactResult:
+    args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    if not isinstance(args, dict):
+        raise QueryError("аргументы инструмента — объект")
+    unknown = set(args) - {"by", "filters", "month_from", "month_to"}
+    if unknown:
+        raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
+    by = args.get("by") or "region"
+    return plan_fact(
+        filters=args.get("filters") or None,
+        by=None if by == "total" else str(by),
+        month_from=args.get("month_from") or None,
+        month_to=args.get("month_to") or None,
+    )
+
+
+def plan_passport_empty(pf: PlanFactResult) -> dict[str, Any]:
+    """Паспорт план-факта без расчёта (нет плана, нет такого региона, нет факта) — для шага ответа."""
+    return {
+        "metric": "plan_fact",
+        "outcome": pf.outcome,
+        "filters": pf.filters,
+        "by": [pf.by] if pf.by else [],
+        "period": pf.period,
+        "plan_coverage": pf.plan_coverage,
+        "caveats": pf.caveats,
     }
 
 
@@ -879,7 +951,13 @@ class Agent:
         if name not in TOOL_NAMES:
             return {"error": f"нет инструмента {name!r}; есть {', '.join(sorted(TOOL_NAMES))}"}
         try:
-            if name == COMPARE_TOOL:
+            if name == PLAN_TOOL:
+                pf = run_plan_fact(fn.get("arguments"))
+                payload = {"tool": PLAN_TOOL, **pf.payload()}
+                hp = {**pf.passport, "outcome": pf.outcome} if pf.passport else plan_passport_empty(pf)
+                passports.append(hp)
+                self._trace.append(trace_line(hp))
+            elif name == COMPARE_TOOL:
                 cmp = run_compare(fn.get("arguments"))
                 payload = compare_payload(cmp)
                 passports.extend([human_passport(cmp.a), human_passport(cmp.b), cmp.passport])

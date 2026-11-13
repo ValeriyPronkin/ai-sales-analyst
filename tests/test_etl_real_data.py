@@ -206,3 +206,18 @@ def test_dangling_codes_on_real_export(tmp_path: Path) -> None:
     ).fetchone()
     conn.close()
     assert 2000 <= empty_2026 <= 2200
+
+
+def test_plan_fact_on_real_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """I-06: план в тыс. ₽ переведён в рубли, две версии сентября — действует последняя, не складываются
+    (эталоны eval п. O-07, O-12). Код не знает ни регионов, ни версий — тест сверяет с эталоном."""
+    from kp_analyst.metrics.plan_fact import plan_fact
+
+    out = tmp_path / "clean.db"
+    build([DEFAULT_SOURCE], out, load_dictionaries())
+    monkeypatch.setenv("KP_CLEAN_DB", str(out))
+    aug = plan_fact(month_from="2026-08", month_to="2026-08")
+    assert [(r["region"], r["pct"]) for r in aug.rows if not r["met"]] == [("Самара", 84.3), ("Набережные Челны", 91.1)]
+    assert round(aug.plan / 1000, 1) == 30334.0 and aug.pct == 104.2
+    sep = plan_fact(by=None, month_from="2026-09", month_to="2026-09")
+    assert sep.pct == 114.0 and {v["version"]: v["pct_if_used"] for v in sep.versions} == {"v1": 104.9, "v2": 114.0}

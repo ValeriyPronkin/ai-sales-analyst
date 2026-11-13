@@ -45,6 +45,7 @@ from kp_analyst.detectors.scale import detect_and_fix
 from kp_analyst.detectors.units import normalize_discounts, normalize_units
 from kp_analyst.etl.catalog import describe_sources
 from kp_analyst.etl.normalize import Dictionaries, load_dictionaries, parse_date
+from kp_analyst.etl.plan import find_plans, version_notes
 
 DEFAULT_SOURCE = REPO_ROOT / "task" / "data" / "sales.db"
 DEFAULT_OUT = REPO_ROOT / "build" / "clean.db"
@@ -93,6 +94,10 @@ CREATE TABLE returns (
 CREATE TABLE dq_findings (
     class TEXT, field TEXT, value TEXT, period TEXT, warehouse TEXT, source TEXT,
     rows INTEGER, amount REAL, note TEXT
+);
+CREATE TABLE plan (
+    month TEXT, region TEXT, category TEXT, amount REAL, version TEXT, comment TEXT, effective INTEGER,
+    file TEXT, region_raw TEXT, category_raw TEXT
 );
 CREATE TABLE build_meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX sales_month_region ON sales(month, region);
@@ -493,6 +498,22 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
             )
         )
 
+    # План (I-06): файлы плана рядом с выгрузкой; сумма в рублях, действующая версия ячейки — последняя
+    plan_rows, plan_problems = find_plans(sources, dicts)
+    for pp in plan_problems:
+        findings.add_many(pp.cls, pp.rows, 0.0, field_name=pp.field, value=pp.value, note=pp.file)
+    for vn in version_notes(plan_rows):
+        findings.add_many(
+            "plan_versions",
+            sum(1 for r in plan_rows if r.month == vn.month),
+            0.0,
+            field_name="plan.version",
+            value=", ".join(v for v, _a, _c in vn.versions),
+            period=vn.month,
+            note="; ".join(f"{v}: {a:.2f} ₽" + (f" ({c})" if c else "") for v, a, c in vn.versions)
+            + f"; действует {vn.effective}",
+        )
+
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(out.name + ".tmp")
     tmp.unlink(missing_ok=True)
@@ -571,6 +592,24 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
             ],
         )
         db.executemany("INSERT INTO dq_findings VALUES (?,?,?,?,?,?,?,?,?)", findings.rows())
+        db.executemany(
+            "INSERT INTO plan VALUES (?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    r.month,
+                    r.region,
+                    r.category,
+                    r.amount,
+                    r.version,
+                    r.comment,
+                    r.effective,
+                    r.file,
+                    r.region_raw,
+                    r.category_raw,
+                )
+                for r in plan_rows
+            ],
+        )
         meta = {
             "built_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
             "sources": json.dumps(meta_sources, ensure_ascii=False),
