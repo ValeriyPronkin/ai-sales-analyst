@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
@@ -24,9 +25,12 @@ from kp_analyst.agent.question import (
     CLARIFY_TEXT,
     MONTH_NAMES,
     MonthAssumption,
+    RelativePeriod,
+    inherits_context,
     looks_like_followup,
     missing_years,
     month_from_context,
+    relative_period,
     season_hint,
 )
 from kp_analyst.config import Provider, load_config
@@ -338,6 +342,27 @@ RETRY_NO_DATA = (
     "нет — так и скажи: «этот показатель я пока не считаю», назови эти поля и что можешь посчитать сейчас. "
     "Если нужного поля в выгрузке нет — оставь «в данных нет» и назови, чего не хватает."
 )
+
+
+RETRY_REL = (
+    "«{phrase}» — это {period} (от сегодняшней даты, не от конца данных). Посчитай за {period} и назови этот период."
+)
+_PERIOD_TOOLS = (None, COMPARE_TOOL, PLAN_TOOL)  # инструменты с периодом; у клиентов и менеджеров — нет
+
+
+def rel_period_counted(payloads: list[dict[str, Any]], rel: RelativePeriod) -> bool:
+    """Посчитано ли за период относительной фразы: какой-то расчёт с периодом кончается на нём."""
+    with_period = [p for p in payloads if p.get("tool") in _PERIOD_TOOLS and p.get("outcome") != "no_entity"]
+    if not with_period:
+        return True  # расчёта с периодом нет — проверять нечего (клиенты, менеджеры, отказ)
+    ends = {(p.get("period") or {}).get("month_to") for p in with_period}
+    ends |= {(p.get("period_b") or {}).get("month_to") for p in with_period}
+    return rel.month_to in ends
+
+
+def today_iso() -> str:
+    """Сегодня по Москве (ГГГГ-ММ-ДД); `KP_TODAY` — для тестов и воспроизводимого eval."""
+    return os.environ.get("KP_TODAY") or dt.datetime.now(dt.timezone(dt.timedelta(hours=3))).date().isoformat()
 
 
 def unconfirmed_no_data(text: str, payloads: list[dict[str, Any]]) -> str | None:
@@ -681,7 +706,14 @@ def context_message(ctx: dict[str, Any]) -> str:
     )
 
 
-def _primary(passports: list[dict[str, Any]], assumption: MonthAssumption | None) -> dict[str, Any] | None:
+def _primary(
+    passports: list[dict[str, Any]], assumption: MonthAssumption | None, rel: RelativePeriod | None = None
+) -> dict[str, Any] | None:
+    if rel:  # «прошлый месяц» — главный расчёт тот, что за этот период (последний такой — после повтора)
+        for cand in reversed(passports):
+            period: dict[str, Any] = cand.get("period") or {}
+            if period.get("month_to") == rel.month_to and cand.get("outcome") == "ok":
+                return dict(cand)
     if assumption:
         for p in passports:
             if (p.get("period") or {}).get("month_from") == assumption.first_month:
@@ -900,7 +932,11 @@ def _system_prompt(cov_from: str | None, cov_to: str | None) -> str:
 
 
 def answer_issues(
-    text: str, payloads: list[dict[str, Any]], question: str, assumption: MonthAssumption | None
+    text: str,
+    payloads: list[dict[str, Any]],
+    question: str,
+    assumption: MonthAssumption | None,
+    rel: RelativePeriod | None = None,
 ) -> tuple[list[Number], list[str], list[str]]:
     """Что не так с ответом: числа без источника; подсказки для повтора; короткие названия проблем."""
     bad = unverified_numbers(text, collect_sources([*payloads, question]))
@@ -936,6 +972,9 @@ def answer_issues(
     if unlabelled:
         prompts.append(RETRY_ESTIMATE.format(num=unlabelled[0], formula=unlabelled[1]))
         issues.append("оценка названа как факт")
+    if rel and not rel_period_counted(payloads, rel):
+        prompts.append(RETRY_REL.format(phrase=rel.phrase, period=f"{rel.month_from}..{rel.month_to}"))
+        issues.append(f"период «{rel.phrase}» посчитан не за {rel.month_from}..{rel.month_to}")
     no_data = unconfirmed_no_data(text, payloads)
     if no_data:
         prompts.append(RETRY_NO_DATA.format(claim=no_data))
@@ -975,6 +1014,9 @@ class Agent:
         return result
 
     def _ask(self, qid: str, question: str, ctx: dict[str, Any] | None, started: float) -> AskResult:
+        if ctx is not None and not inherits_context(question):
+            # Полный самостоятельный вопрос — новый разговор: фильтры прошлого не подмешиваются (П-20, D-54)
+            ctx = None
         if ctx is None and looks_like_followup(question):
             # «А по Казани?» без прошлого вопроса — переспрашиваем, а не гадаем; модель не нужна
             return AskResult(qid, "clarify", CLARIFY_TEXT, model=served_model(self.llm.provider_cfg))
@@ -990,7 +1032,10 @@ class Agent:
         ]
         if ctx:
             messages.append({"role": "system", "content": context_message(ctx)})
-        assumption = month_from_context(question, (ctx or {}).get("month_from"), cov_from, cov_to)
+        rel = relative_period(question, today_iso(), cov_from, cov_to)
+        assumption = None if rel else month_from_context(question, (ctx or {}).get("month_from"), cov_from, cov_to)
+        if rel:
+            messages.append({"role": "system", "content": rel.hint()})
         if assumption:
             messages.append({"role": "system", "content": assumption.hint()})
         season = None if assumption or (ctx or {}).get("compare") else season_hint(question, cov_from, cov_to)
@@ -1019,7 +1064,7 @@ class Agent:
                         messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": content})
                     continue
                 last_text = (resp.content or "").strip()
-                bad, prompts, issues = answer_issues(last_text, payloads, question, assumption)
+                bad, prompts, issues = answer_issues(last_text, payloads, question, assumption, rel)
                 if prompts and not retried:
                     retried = True
                     messages.append({"role": "assistant", "content": last_text})
@@ -1047,12 +1092,13 @@ class Agent:
                 note = mark_unverified(last_text, unverified_numbers(last_text, sources)) + "\n\n" + note
             result = AskResult(qid, "no_answer", note, passports)
 
-        primary = _primary(passports, assumption)
+        primary = _primary(passports, assumption, rel)
         if result.status in ("ok", "unverified"):
             result.understood = understood_from(primary) if primary else None
             line = understood_text(result.understood) if result.understood else None
             result.answer = with_understood_line(result.answer, line)
-        absent = assumption.absent_line(data_last_date()) if assumption else None
+        said = rel or assumption
+        absent = said.absent_line(data_last_date()) if said else None
         if absent and result.status in ("ok", "unverified"):
             # месяца нет в последнем году выгрузки — допущение о годе пишет код, первой строкой (O-11, D-47)
             result.answer = absent + "\n" + result.answer

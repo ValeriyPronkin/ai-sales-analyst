@@ -286,3 +286,117 @@ def season_hint(question: str, coverage_from: str | None, coverage_to: str | Non
             f"{_add_months(start, -1)}; периоды разной длины — сравнивай в среднем за месяц."
         )
     return f"В вопросе сезон без года: {name}. Это последний такой сезон в данных: {start}..{end}."
+
+
+# --- контекст только в уточнении (П-20, D-54) ----------------------------------------------------------------
+
+_FOLLOWUP_START = re.compile(
+    r"^\s*(?:а|и|ну\s+а|тогда|а\s+если|ещё|еще|также|а\s+ещё|а\s+еще)(?:[\s,]|$)", re.IGNORECASE
+)
+# отсылки к прошлому ответу; «этого года», «этот месяц» — указание периода, не отсылка
+_TIME_THIS = re.compile(r"\b(?:эт|текущ)\w*\s+(?:год|месяц|квартал|недел)\w*", re.IGNORECASE)
+_ANAPHORA = re.compile(
+    r"(?<![а-яё])(?:её|ее|его|их|они|них|ним|ней|нему|этот|эта|это|эти|этого|этой|этих|этим|этому|"
+    r"тот\s+же|та\s+же|те\s+же|там\s+же|тогда\s+же|ушедш\w*|оставш\w*|из\s+них|у\s+них)(?![а-яё])",
+    re.IGNORECASE,
+)
+FOLLOWUP_SHORT_WORDS = 3
+
+
+def inherits_context(question: str) -> bool:
+    """Наследует ли вопрос контекст прошлого: уточнение («а…», «и…», «ещё…»), отсылка («её», «из ушедших»,
+    «этот сбой») или очень короткий вопрос. Полный самостоятельный вопрос — новый разговор (П-20)."""
+    if _FOLLOWUP_START.match(question) or len(question.split()) <= FOLLOWUP_SHORT_WORDS:
+        return True
+    return bool(_ANAPHORA.search(_TIME_THIS.sub(" ", question)))
+
+
+# --- относительные периоды от сегодняшней даты (П-15, D-54) ---------------------------------------------------
+
+_REL_MONTH = re.compile(
+    r"(?<![а-яё])(позапрошл|прошл|прошедш|предыдущ|эт|текущ)\w*\s+месяц\w*|(?<![а-яё])в\s+этом\s+месяце", re.IGNORECASE
+)
+_REL_YEAR = re.compile(
+    r"(?<![а-яё])(позапрошл|прошл|прошедш|предыдущ|эт|текущ)\w*\s+год\w*|в\s+этом\s+году", re.IGNORECASE
+)
+_REL_QUARTER = re.compile(r"(?<![а-яё])(позапрошл|прошл|прошедш|предыдущ|эт|текущ)\w*\s+квартал\w*", re.IGNORECASE)
+
+
+def _shift_month(ym: str, n: int) -> str:
+    y, m = int(ym[:4]), int(ym[5:7]) - 1 + n
+    return f"{y + m // 12:04d}-{m % 12 + 1:02d}"
+
+
+def _back(word: str | None) -> int:
+    w = (word or "эт").lower()
+    return 2 if w.startswith("позапрошл") else (1 if w.startswith(("прошл", "прошедш", "предыдущ")) else 0)
+
+
+@dataclass(frozen=True)
+class RelativePeriod:
+    """«Прошлый месяц», «этот год» — от сегодняшней даты, а не от конца данных (П-15). Период считает код."""
+
+    phrase: str
+    month_from: str
+    month_to: str
+    asked_from: str  # как понят вопрос до обрезки по данным
+    asked_to: str
+    today: str  # ГГГГ-ММ-ДД
+
+    def hint(self) -> str:
+        span = self.month_from if self.month_from == self.month_to else f"{self.month_from}..{self.month_to}"
+        return (
+            f"«{self.phrase}» считается от сегодняшней даты ({_ru(self.today)}), а не от конца данных: это {span}. "
+            f"Считай за {span}; если сравниваешь «к прошлому», база — такой же период перед ним."
+        )
+
+    def absent_line(self, last_date: str | None) -> str | None:
+        """Первая строка от кода, если периода вопроса в данных нет целиком."""
+        if (self.month_from, self.month_to) == (self.asked_from, self.asked_to):
+            return None
+        until = f", выгрузка до {_ru(last_date)}" if last_date else ""
+        asked = self.asked_from if self.asked_from == self.asked_to else f"{self.asked_from}..{self.asked_to}"
+        took = self.month_from if self.month_from == self.month_to else f"{self.month_from}..{self.month_to}"
+        if self.month_to < self.asked_from:  # периода нет вовсе — взят последний такой же длины
+            return f"«{self.phrase}» — это {asked}; в данных его нет{until}; считаю последний доступный: {took}."
+        return f"«{self.phrase}» — это {asked}; в данных есть только {took}{until}."
+
+
+def _ru(iso: str) -> str:
+    return f"{iso[8:10]}.{iso[5:7]}.{iso[:4]}"
+
+
+def relative_period(
+    question: str, today: str, coverage_from: str | None, coverage_to: str | None
+) -> RelativePeriod | None:
+    """Относительный период вопроса → месяцы. Нет в данных — последний доступный такой же длины (с оговоркой)."""
+    if not coverage_from or not coverage_to:
+        return None
+    now = today[:7]
+    m = _REL_MONTH.search(question)
+    if m:
+        a = b = _shift_month(now, -_back(m.group(1)))
+    else:
+        m = _REL_QUARTER.search(question)
+        if m:
+            q0 = f"{now[:4]}-{(int(now[5:7]) - 1) // 3 * 3 + 1:02d}"
+            a = _shift_month(q0, -3 * _back(m.group(1)))
+            b = _shift_month(a, 2)
+        else:
+            m = _REL_YEAR.search(question)
+            if not m:
+                return None
+            year = int(now[:4]) - _back(m.group(1))
+            month = _MONTH_RE.search(question)
+            if month:
+                num = next(n for stem, n in MONTH_STEMS if re.fullmatch(stem, month.group(1).lower()))
+                a = b = f"{year:04d}-{num:02d}"
+            else:
+                a, b = f"{year:04d}-01", min(f"{year:04d}-12", now)
+    phrase = m.group(0).strip()
+    fa, fb = max(a, coverage_from), min(b, coverage_to)
+    if fa > fb:  # периода нет в данных — последний доступный такой же длины
+        n = (int(b[:4]) - int(a[:4])) * 12 + int(b[5:7]) - int(a[5:7])
+        fb = coverage_to
+        fa = max(_shift_month(fb, -n), coverage_from)
+    return RelativePeriod(phrase, fa, fb, a, b, today)
