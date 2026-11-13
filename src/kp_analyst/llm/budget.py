@@ -99,10 +99,17 @@ class Budget:
     ledger: Ledger
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC)
 
+    def __post_init__(self) -> None:
+        self.started = self.now()  # начало прогона — для потолка per_run_rub
+
     def check(self, question_id: str, estimate: float) -> None:
         """Бросает BudgetExceeded до вызова провайдера, если любой из лимитов будет превышен."""
         lim = self.config.limits
         now = self.now()
+        if lim.per_run_rub is not None:
+            spent_run = self.ledger.spent_since(self.started)
+            if spent_run + estimate > lim.per_run_rub:
+                raise BudgetExceeded("на прогон", spent_run, estimate, lim.per_run_rub)
         spent_q = self.ledger.spent_question(question_id)
         if spent_q + estimate > lim.per_question_rub:
             raise BudgetExceeded("на вопрос", spent_q, estimate, lim.per_question_rub)

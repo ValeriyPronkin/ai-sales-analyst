@@ -171,3 +171,23 @@ def test_spend_recorded_and_journal_has_no_prompt(tmp_path: Path, clean_db: Path
     entry = json.loads(journal)
     assert entry["question_id"] == "q1" and entry["step"] == "plan" and entry["cost_rub"] > 0
     assert "Сколько купил" not in journal and "client#1" not in journal and CLIENT_NAME not in journal
+
+
+def test_env_overrides_limit_once_without_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#10: разовый лимит на вопрос и потолок на прогон — из окружения; без переменных — как в конфиге."""
+    assert load_config().limits.per_question_rub == 5.0 and load_config().limits.per_run_rub is None
+    monkeypatch.setenv("KP_LIMIT_PER_QUESTION_RUB", "20")
+    monkeypatch.setenv("KP_LIMIT_RUN_RUB", "100")
+    lim = load_config().limits
+    assert (lim.per_question_rub, lim.per_run_rub) == (20.0, 100.0)
+
+
+def test_run_ceiling_blocks_before_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KP_LIMIT_RUN_RUB", "10")
+    llm, mock = make_llm(tmp_path)
+    llm.ledger.record(llm.now() - dt.timedelta(hours=1), "before", "deepseek", "x", 4.0)  # до прогона — не в счёт
+    for i in range(3):
+        llm.ledger.record(llm.now() + dt.timedelta(seconds=1), f"run{i}", "deepseek", "x", 3.4)
+    with pytest.raises(BudgetExceeded, match="на прогон"):
+        llm.chat("next", [{"role": "user", "content": "вопрос"}])
+    assert mock.calls == []

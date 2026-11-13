@@ -54,6 +54,11 @@ def _blank(text: str, pattern: re.Pattern[str]) -> str:
     return pattern.sub(lambda m: " " * len(m.group(0)), text)
 
 
+_MONTH_BEFORE = re.compile(
+    r"(?:январ|феврал|март|апрел|ма[йяе]|июн|июл|август|сентябр|октябр|ноябр|декабр)[а-яё]*\s+$", re.IGNORECASE
+)
+
+
 def extract_numbers(text: str, *, skip_trivial: bool = True) -> list[Number]:
     """Числа в тексте. skip_trivial — пропускать годы и мелкие целые (для ответа; для источников — нет)."""
     scrubbed = _blank(_blank(text, _DATE), _CODE)
@@ -65,6 +70,10 @@ def extract_numbers(text: str, *, skip_trivial: bool = True) -> list[Number]:
         mult = _mult(suf)
         # «1,17 → 0,79 млн», «1,17–0,79 млн»: число без единицы перед стрелкой или тире берёт единицу следующего
         # (так пишут по-русски; 08_recheck, D-65)
+        # год после месяца («февраль 2026 — 26,05 млн») — дата, а не начало диапазона (I-13)
+        after_month = bool(_MONTH_BEFORE.search(scrubbed[max(0, m.start() - 20) : m.start()]))
+        if skip_trivial and after_month and not frac and not suf and int(digits) in YEARS:
+            continue
         if not suf and i + 1 < len(matches) and _RANGE_GAP.fullmatch(scrubbed[m.end() : matches[i + 1].start()]):
             nxt = matches[i + 1].group("suf")
             if nxt and _mult(nxt) > 1:
