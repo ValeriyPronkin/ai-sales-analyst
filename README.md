@@ -61,6 +61,7 @@
 | [`DECISIONS.md`](DECISIONS.md) | почему сделано так — по решению на запись |
 | [`eval/`](eval/), [`docs/eval/`](docs/eval/) | кейсы проверки и отчёты прогонов |
 | [`config/`](config/) | словари синонимов, пороги, модели, цены, лимиты |
+| [`docs/economics.md`](docs/economics.md) | стоимость в месяц против ручной отчётности, с допущениями |
 | «Ограничения» (ниже) | заглушки и что будет в проде |
 
 ## Запуск с нуля
@@ -153,7 +154,9 @@ make eval ONLY=O-01    # один кейс
 
 - Основная модель — DeepSeek (`DEEPSEEK_API_KEY`). Российская — GigaChat (`GIGACHAT_CREDENTIALS`,
   scope `GIGACHAT_API_PERS`, нужен сертификат `~/.certs/russian_trusted_root_ca.pem`).
-- Сменить модель: `default_provider` в `config/providers.toml`.
+- Сменить модель — настройкой, код не меняется: `KP_PROVIDER=gigachat_lite` в `.env` (или `default_provider`
+  в `config/providers.toml`); для eval — `--provider gigachat_lite`. Провайдеры: `deepseek`, `gigachat`
+  (GigaChat-2-Pro), `gigachat_lite` (GigaChat-2), `mock`. Сравнение на eval — `docs/eval/2026-11-13-providers.md`.
 - Лимиты на обе модели вместе: 5 ₽ на вопрос, 500 ₽ в сутки, 300 ₽ на ночь.
 
 ## Разработка
@@ -169,9 +172,7 @@ make eval ONLY=O-01    # один кейс
 
 Каждая заглушка в коде помечена `STUB: <id>`; CI проверяет, что она есть в этом списке (`scripts/check_stubs.py`).
 
-| Метка | Что | Статус сейчас | Как в проде |
-|---|---|---|---|
-| `STUB: gigachat-client` | Клиент GigaChat в обёртке LLM | нет: цены и настройки в конфиге, клиент — I-20 | GigaChat или модель в контуре заказчика |
+Сейчас заглушек в коде нет (клиент GigaChat подключён в I-20).
 
 Принятые ограничения решения (D-15), появятся в коде вместе с соответствующими частями:
 
