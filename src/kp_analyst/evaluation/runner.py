@@ -12,7 +12,8 @@
 - `num` (`rub` | `count` | `pct` | `any`) с `min`/`max` — в ответе есть такое число в диапазоне (включительно);
 - `re` — регулярное выражение (или список — все), без учёта регистра;
 - `near` — список регулярок: есть фрагмент ответа (строка или фраза), где есть все они (и число `num`, если задано);
-- `order` — регулярки встречаются все и в этом порядке (по первому вхождению);
+- `order` — регулярки встречаются все и в этом порядке: позиция — пункт рейтинга (фрагмент начинается с регулярки),
+  иначе фрагмент с регуляркой и числом, иначе первое вхождение («крупнейшие» в заголовке — не «Крупа»);
 - `first` и `others` — `first` есть и стоит раньше любой из `others`, которые есть;
 - `unless` — если совпало (во фрагменте `near` или во всём ответе), проверка не выполнена.
 
@@ -234,6 +235,29 @@ def _pos(pattern: str, text: str) -> int | None:
     return m.start() if m else None
 
 
+_ITEM_MARK = re.compile(r"^[\s\-–—•*·\d.)«\"]*")
+
+
+def _item_pos(pattern: str, text: str) -> int | None:
+    """Позиция пункта рейтинга: фрагмент, который начинается с регулярки (пункт списка — имя, затем значение);
+    нет такого — фрагмент с регуляркой и числом; нет и его — первое вхождение."""
+    spans: list[tuple[int, str]] = []
+    start = 0
+    for seg in _SEGMENT.split(text):
+        at = text.find(seg, start)
+        if at >= 0:
+            start = at + len(seg)
+            spans.append((at, seg))
+    for at, seg in spans:
+        body = seg[_ITEM_MARK.match(seg).end() :]  # type: ignore[union-attr]
+        if re.match(pattern, body, re.IGNORECASE):
+            return at
+    for at, seg in spans:
+        if _has(pattern, seg) and answer_numbers(seg):
+            return at + (_pos(pattern, seg) or 0)
+    return _pos(pattern, text)
+
+
 def holds(c: Check, answer: str) -> bool:
     if c.near:
         return any(
@@ -250,7 +274,7 @@ def holds(c: Check, answer: str) -> bool:
     if not all(_has(p, answer) for p in c.re):
         return False
     if c.order:
-        pos = [_pos(p, answer) for p in c.order]
+        pos = [_item_pos(p, answer) for p in c.order]
         if any(p is None for p in pos) or pos != sorted(pos):  # type: ignore[type-var]
             return False
     if c.first:

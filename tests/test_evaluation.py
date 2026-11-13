@@ -321,3 +321,15 @@ def test_rescore_replays_saved_answers(repo: dict[str, Case], tmp_path: Path, mo
     again = json.loads((tmp_path / "report-R1-rescored.json").read_text(encoding="utf-8"))
     assert again["passed"] == 1 and again["cost_rub"] == pytest.approx(0.03)
     assert [s["answer"] for s in again["results"][0]["steps"]] == REFERENCE["O-09"]
+
+
+def test_order_uses_list_items_not_header_words() -> None:
+    """O-04, eval 13.11: «Три крупнейшие» в заголовке — не пункт «Крупа»; порядок — по пунктам рейтинга."""
+    from kp_analyst.evaluation.runner import Check, holds
+
+    ok = "Три крупнейшие категории (итог 318 ₽):\n1. Чай, кофе — 84 ₽\n2. Масло, соусы — 62 ₽\n3. Крупа, мука — 44 ₽"
+    bad = "Три крупнейшие категории (итог 318 ₽):\n1. Чай, кофе — 84 ₽\n2. Крупа, мука — 62 ₽\n3. Масло — 44 ₽"
+    rank = Check(label="порядок", order=("ча[йя]|кофе", "масл", "круп"))
+    assert holds(rank, ok) and not holds(rank, bad)
+    prose = "Больше всего — чай и кофе, 84 ₽; затем масло, 62 ₽; крупа — 44 ₽."  # без списка — как раньше
+    assert holds(rank, prose)
