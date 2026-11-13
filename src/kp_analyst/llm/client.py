@@ -46,7 +46,11 @@ class ChatResponse:
 
 class ChatProvider(Protocol):
     def chat(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, max_tokens: int
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        max_tokens: int,
+        require_tool: bool = False,
     ) -> ChatResponse: ...
 
 
@@ -56,9 +60,17 @@ class MockProvider:
     def __init__(self, reply: Callable[[list[dict[str, Any]]], ChatResponse] | str = "mock") -> None:
         self.reply = reply
         self.calls: list[list[dict[str, Any]]] = []
+        self.required: list[bool] = []  # требовался ли вызов инструмента на этом шаге (I-13)
 
-    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, max_tokens: int) -> ChatResponse:
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        max_tokens: int,
+        require_tool: bool = False,
+    ) -> ChatResponse:
         self.calls.append(messages)
+        self.required.append(require_tool)
         if callable(self.reply):
             return self.reply(messages)
         text = json.dumps(messages, ensure_ascii=False)
@@ -72,7 +84,13 @@ class OpenAICompatibleProvider:
         self.provider = provider
         self.timeout_s = timeout_s
 
-    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, max_tokens: int) -> ChatResponse:
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        max_tokens: int,
+        require_tool: bool = False,
+    ) -> ChatResponse:
         key = os.environ.get(self.provider.api_key_env or "")
         if not key:
             raise RuntimeError(f"нет ключа в переменной {self.provider.api_key_env} (см. .env.example)")
@@ -84,6 +102,8 @@ class OpenAICompatibleProvider:
         }
         if tools:
             body["tools"] = tools
+            if require_tool:
+                body["tool_choice"] = "required"  # повтор после ответа без расчёта (I-13)
         resp = httpx.post(
             f"{self.provider.base_url}/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
@@ -244,7 +264,15 @@ class GigaChatProvider:
         self._expires_at = exp / 1000 if exp > 1e11 else (exp or time.time() + 1500)
         return self._token
 
-    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, max_tokens: int) -> ChatResponse:
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        max_tokens: int,
+        require_tool: bool = False,
+    ) -> ChatResponse:
+        # «обязательно вызвать функцию» GigaChat не умеет (только auto / none / конкретная функция) —
+        # require_tool держится на подсказке в сообщениях (I-13)
         body = {**to_gigachat(messages, tools), "model": self.provider.model, "max_tokens": max_tokens}
         # temperature=0 GigaChat не принимает (нужно > 0); близкий к детерминированному — малый top_p
         body["top_p"] = 0.01
@@ -341,17 +369,19 @@ class LLM:
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int = 1500,
         step: str = "",
+        require_tool: bool = False,
     ) -> ChatResponse:
         safe = self.guard.prepare(messages)  # RawDataError — до оценки и до вызова
         estimate = self.estimate(safe, tools, max_tokens)
         self.budget.check(question_id, estimate)  # BudgetExceeded — до вызова
         prompt = json.dumps([safe, tools or []], ensure_ascii=False)
         started = time.monotonic()
-        resp = self.provider.chat(safe, tools, max_tokens)
+        kw = {"require_tool": True} if require_tool else {}
+        resp = self.provider.chat(safe, tools, max_tokens, **kw)
         retried = False
         if resp.usage.input_tokens == 0 and resp.usage.output_tokens == 0 and not resp.content and not resp.tool_calls:
             self.budget.check(question_id, estimate)
-            resp = self.provider.chat(safe, tools, max_tokens)  # F4: повтор на пустой ответ без токенов
+            resp = self.provider.chat(safe, tools, max_tokens, **kw)  # F4: повтор на пустой ответ без токенов
             retried = True
         latency = time.monotonic() - started
         u = resp.usage

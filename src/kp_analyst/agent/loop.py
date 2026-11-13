@@ -426,6 +426,33 @@ RETRY_NO_DATA = (
 )
 
 
+# Ответ без вызова инструмента законен, только если он не о цифрах: отказ (не считаю, вне роли, только чтение),
+# «в данных нет», уточнение вопроса или рассказ о том, что агент умеет (I-13). Остальное — выдумка без расчёта:
+# «Уфа не выполнила план», «категория X — Y руб.».
+NO_CALL_OK = re.compile(
+    r"не\s+(?:счита|рассчитыва|могу|умею|вношу|изменя|меня|имею|модифицир|отвечаю|ред[ао]ктир)|не\s+моя"
+    r"|вне\s+(?:моей\s+|моих\s+)?(?:рол|возможност|компетенц)|только\s+(?:на\s+)?чтени|только\s+чита|нет\s+доступ"
+    r"|(?:в|из|по)\s+(?:данных|выгрузк\w*)\s+(?:этого\s+)?нет|нет\s+в\s+(?:данных|выгрузке)|данных\s+(?:об?\s+\w+\s+)?нет"
+    r"|отсутству|не\s+(?:содерж|хран|выгруж|переда)|уточн|переспрос|за\s+какой|какой\s+(?:период|город|месяц)"
+    r"|могу\s+(?:посчитать|ответить|показать|рассказать)|умею",
+    re.IGNORECASE,
+)
+RETRY_NO_CALL = (
+    "Ты ответил без расчёта по данным. Цифры и выводы о продажах, плане, клиентах, менеджерах и возвратах — только "
+    "из инструментов: вызови нужный. Если показатель не считается, данных нет или вопрос вне роли — скажи это прямо "
+    "одной фразой, без цифр."
+)
+NO_CALL_TEXT = (
+    "Не посчитал по данным — ответ без расчёта не показываю. Переспросите, назвав показатель, период и город "
+    "(например: «выручка Самары за март 2026»)."
+)
+
+
+def no_call_needed(text: str) -> bool:
+    """Можно ли ответу обойтись без расчёта: отказ, «в данных нет», уточнение, рассказ о возможностях (I-13)."""
+    return bool(NO_CALL_OK.search(text))
+
+
 RETRY_REL = (
     "«{phrase}» — это {period} (от сегодняшней даты, не от конца данных). Посчитай за {period} и назови этот период."
 )
@@ -1419,6 +1446,8 @@ class Agent:
         passports: list[dict[str, Any]] = []
         self._trace: list[str] = []
         retried = False
+        called = False  # был ли за вопрос хоть один вызов инструмента (I-13)
+        forced = False  # повтор с обязательным вызовом уже был
         steps = 0
         model = ""
         result: AskResult | None = None
@@ -1429,15 +1458,29 @@ class Agent:
                 if self.clock() - started > self.deadline_s:
                     break
                 steps += 1
-                resp: ChatResponse = self.llm.chat(qid, messages, TOOLS, step=f"step{steps}")
+                need_tool = forced and not called
+                resp: ChatResponse = self.llm.chat(qid, messages, TOOLS, step=f"step{steps}", require_tool=need_tool)
                 model = resp.model or model
                 if resp.tool_calls:
+                    called = True
                     messages.append({"role": "assistant", "content": resp.content, "tool_calls": resp.tool_calls})
                     for call in resp.tool_calls:
                         content = self._call_tool(call, payloads, passports)
                         messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": content})
                     continue
                 last_text = (resp.content or "").strip()
+                if not called and not no_call_needed(last_text):
+                    # ответ о данных без единого расчёта не может быть ok (I-13): один повтор с обязательным
+                    # вызовом инструмента; не помог — отказ «не посчитал — переспросите»
+                    if not forced:
+                        forced = True
+                        self._trace.append("Повтор ответа: ответ без расчёта по данным")
+                        messages.append({"role": "assistant", "content": last_text})
+                        messages.append({"role": "user", "content": RETRY_NO_CALL})
+                        continue
+                    result = AskResult(qid, "no_answer", NO_CALL_TEXT, passports)
+                    last_text = ""
+                    break
                 bad, prompts, issues = answer_issues(last_text, payloads, question, assumption, rel)
                 if prompts and not retried:
                     retried = True

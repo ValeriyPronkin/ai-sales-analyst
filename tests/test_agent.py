@@ -193,7 +193,9 @@ def test_invented_number_marked_after_retry(tmp_path: Path, clean_db: Path) -> N
 
 def test_number_without_any_tool_call_is_flagged(tmp_path: Path, clean_db: Path) -> None:
     agent, _ = make_agent(tmp_path, clean_db, scripted(text("Выручка примерно 5 000 000 ₽.")))
-    assert agent.ask("Выручка?").status == "unverified"
+    r = agent.ask("Выручка?")
+    # I-13: было «unverified» с пометкой; ответ о данных без расчёта теперь не показывается вовсе
+    assert r.status == "no_answer" and "5 000 000" not in r.answer
 
 
 def test_tool_errors_go_back_to_model(tmp_path: Path, clean_db: Path) -> None:
