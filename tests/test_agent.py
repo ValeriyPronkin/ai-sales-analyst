@@ -467,11 +467,15 @@ def test_context_goes_to_model_as_aggregates_only(tmp_path: Path, clean_db: Path
         {"filters": {"region": ["x" * 200]}},
     ],
 )
-def test_bad_context_rejected(ctx: dict[str, Any], clean_db: Path) -> None:
+def test_bad_context_dropped_not_422(ctx: dict[str, Any], clean_db: Path) -> None:
+    """Б-1 (D-52): непринятый контекст — не ошибка человеку: вопрос как новый, со строкой «не учтён»; в модель
+    контекст не уходит (уточнение без контекста — переспрос без вызова модели)."""
     from kp_analyst.app import app
 
     resp = TestClient(app).post("/ask", json={"question": "А по Бете?", "context": ctx})
-    assert resp.status_code == 422
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["answer"].startswith("Предыдущий вопрос не учтён") and body["status"] == "clarify"
 
 
 def test_understood_line_written_by_code_not_model(tmp_path: Path, clean_db: Path) -> None:

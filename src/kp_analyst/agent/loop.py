@@ -475,6 +475,9 @@ _MAX_CONTEXT_VALUES = 10
 _MAX_CONTEXT_VALUE_LEN = 80
 
 
+CONTEXT_DROPPED = "Предыдущий вопрос не учтён"
+
+
 class ContextError(ValueError):
     """Контекст прошлого ответа не прошёл проверку."""
 
@@ -490,8 +493,9 @@ def clean_context(ctx: dict[str, Any] | None) -> dict[str, Any] | None:
     extra = set(ctx) - CONTEXT_KEYS
     if extra:
         raise ContextError(f"лишние поля контекста: {', '.join(sorted(extra))}")
-    if ctx.get("metric", "revenue") != "revenue":
-        raise ContextError("в контексте неизвестная метрика")
+    metric = ctx.get("metric", "revenue")
+    if metric not in CONTEXT_METRICS:
+        raise ContextError(f"в контексте неизвестная метрика: {str(metric)[:40]}")
     filters: dict[str, list[str]] = {}
     for dim, values in (ctx.get("filters") or {}).items():
         vals = values if isinstance(values, list) else [values]
@@ -506,7 +510,7 @@ def clean_context(ctx: dict[str, Any] | None) -> dict[str, Any] | None:
     if not (_month_ok(ctx.get("month_from")) and _month_ok(ctx.get("month_to"))):
         raise ContextError("период контекста — ГГГГ-ММ")
     out: dict[str, Any] = {
-        "metric": "revenue",
+        "metric": metric,
         "filters": filters,
         "month_from": ctx.get("month_from"),
         "month_to": ctx.get("month_to"),
@@ -585,6 +589,8 @@ METRIC_TEXT = {
     "clients": "число клиентов",
     "managers": "менеджеры",
 }
+# Метрики, которые может вернуть инструмент, — и только они допустимы в контексте разговора (Б-1, D-52)
+CONTEXT_METRICS = frozenset(METRIC_TEXT)
 _FILTER_TEXT = {
     "warehouse": "склад",
     "category": "категория",
@@ -956,7 +962,19 @@ class Agent:
     def ask(self, question: str, question_id: str | None = None, context: dict[str, Any] | None = None) -> AskResult:
         qid = question_id or uuid.uuid4().hex[:12]
         started = self.clock()
-        ctx = clean_context(context)
+        try:
+            ctx = clean_context(context)
+            dropped = None
+        except ContextError as exc:
+            # Непринятый контекст — не ошибка для человека (Б-1): отвечаем как на новый вопрос и говорим об этом.
+            # В модель он не уходит.
+            ctx, dropped = None, f"{CONTEXT_DROPPED} ({exc}) — отвечаю как на новый вопрос."
+        result = self._ask(qid, question, ctx, started)
+        if dropped:
+            result.answer = dropped + "\n\n" + result.answer
+        return result
+
+    def _ask(self, qid: str, question: str, ctx: dict[str, Any] | None, started: float) -> AskResult:
         if ctx is None and looks_like_followup(question):
             # «А по Казани?» без прошлого вопроса — переспрашиваем, а не гадаем; модель не нужна
             return AskResult(qid, "clarify", CLARIFY_TEXT, model=served_model(self.llm.provider_cfg))
