@@ -270,3 +270,23 @@ def test_returns_spike_on_real_export(tmp_path: Path) -> None:
     build([DEFAULT_SOURCE], out, load_dictionaries())
     found = {(s.slice, s.code, s.month) for s in spikes(out) if s.in_answer}
     assert {("Уфа", "R07", "2026-10"), ("вся компания", "R07", "2026-10")} <= found
+
+
+def test_dq_report_names_where_and_when(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """08 (D-65): отчёт качества называет склад и даты сбоев, склоняет и сворачивает кандидатов."""
+    from kp_analyst.etl.dq_report import main, plural
+
+    assert [plural(n, "строка", "строки", "строк") for n in (1, 3, 5, 11, 21, 112)] == [
+        "1 строка",
+        "3 строки",
+        "5 строк",
+        "11 строк",
+        "21 строка",
+        "112 строк",
+    ]
+    out = tmp_path / "clean.db"
+    build([DEFAULT_SOURCE], out, load_dictionaries())
+    assert main(["--db", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "склад W03: 2025-08-04 … 2025-08-09" in text and "склад W01: 2026-02-09 … 2026-02-14" in text
+    assert "1 находка" in text and "… и ещё" in text and "1 находок" not in text
