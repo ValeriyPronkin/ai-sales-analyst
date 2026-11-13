@@ -19,7 +19,14 @@ from typing import Any
 
 import httpx
 
-from kp_analyst.agent.entities import Index, ManagerRef, load_managers, norm, resolve, resolve_manager
+from kp_analyst.agent.entities import (
+    Index,
+    ManagerRef,
+    known_word_forms,
+    load_managers,
+    resolve,
+    resolve_manager,
+)
 from kp_analyst.agent.numbers import Number, collect_sources, extract_numbers, mark_unverified, unverified_numbers
 from kp_analyst.agent.question import (
     CLARIFY_TEXT,
@@ -1327,7 +1334,11 @@ class Agent:
             return AskResult(qid, "clarify", CLARIFY_TEXT, model=served_model(self.llm.provider_cfg))
         # Менеджер по фамилии (П-13, D-57): нет такой, но есть похожие — переспрос без модели; тёзки — подсказка
         index = entity_index()
-        mres = resolve_manager(question, manager_index(), set(index.client_vocab) | {norm(r) for r in index.regions})
+        dicts = load_dictionaries()
+        not_surnames = set(index.client_vocab) | known_word_forms(
+            [*index.regions, *dicts.regions, *dicts.categories.values(), *dicts.channels.values()]
+        )
+        mres = resolve_manager(question, manager_index(), not_surnames)
         if mres.clarify:
             return AskResult(qid, "clarify", mres.clarify, model=served_model(self.llm.provider_cfg))
         manager_named = mres.question != question or mres.hint is not None

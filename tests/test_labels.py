@@ -243,3 +243,14 @@ def test_plan_by_manager_not_repeated_by_model(tmp_path: Path, db: Path) -> None
     r = agent.ask("Кто из менеджеров не выполнил план?")
     assert r.answer.count("Плана по менеджерам") == 1 and r.answer.splitlines()[0] == PLAN_BY_MANAGER_LINE
     assert "Выручка — 2 000 ₽." in r.answer
+
+
+def test_city_words_in_cases_are_not_surnames(db: Path) -> None:
+    """08 (D-65): «менеджеров Набережных Челнов» — город в родительном, а не фамилия «Челнов»."""
+    from kp_analyst.agent.entities import known_word_forms
+
+    ms = load_managers(db)
+    ns = known_word_forms(["Набережные Челны", "Нижний Новгород"])
+    r = resolve_manager("Кто из менеджеров Набережных Челнов сильнее всего просел?", ms, ns)
+    assert r.clarify is None and r.question.endswith("просел?")
+    assert resolve_manager("Как работает менеджер Челнов?", ms, set()).clarify  # без знания городов — переспрос

@@ -336,6 +336,15 @@ def _nominative(word: str, lemmas: set[str]) -> str:
     return base.capitalize()
 
 
+def known_word_forms(names: list[str]) -> set[str]:
+    """Слова названий (города, категории, каналы) во всех падежах — не фамилии: «Набережных Челнов» ≠ «Челнов»."""
+    out: set[str] = set()
+    for name in names:
+        for t in tokens(name):
+            out |= forms(t)
+    return out
+
+
 def resolve_manager(question: str, managers: list[ManagerRef], known_words: set[str]) -> Resolution:
     """Фамилия менеджера в вопросе → ФИО (дальше его скрывает псевдонимизатор); тёзки — переспрос; фамилии нет
     в справочнике, но есть похожие (фамилия или отчество от неё) — переспрос со списком, без вызова модели."""
