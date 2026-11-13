@@ -9,9 +9,9 @@ install:
 run: install
 	uv run $(if $(wildcard .env),--env-file .env,) uvicorn kp_analyst.app:app --host 0.0.0.0 --port $(PORT)
 
-## STUB: etl-build — ETL (task/data → clean.db) появится в S2
-build:
-	@echo "make build: ETL ещё не реализован (S2)" >&2; exit 1
+## Собрать build/clean.db из выгрузки (источник — только чтение). Несколько кусков: KP_SOURCES=a.db:b.db
+build: install
+	uv run python -m kp_analyst.etl.build
 
 ## STUB: eval-runner — раннер eval появится в S5
 eval:

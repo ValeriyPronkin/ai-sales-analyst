@@ -1,0 +1,449 @@
+"""Сборка clean.db из одного или нескольких кусков выгрузки (D-21).
+
+Источник открывается только на чтение (`mode=ro`, `query_only`). clean.db — производная: пишет только ETL,
+собирается заново целиком и подменяется атомарно.
+
+Правила (S2):
+- даты приводятся к ISO; строки не в ISO — находка `date_format`, нераспознанные — `date_unparsed`;
+- дубли по ключу `(order_id, line_no)`: полные — `duplicate_exact`, одна строка остаётся;
+  разные строки с одним ключом — `duplicate_conflict`, остаётся строка из более позднего куска;
+- выручка по D-20: классы статусов из конфига, неизвестный статус — находка и не выручка;
+- регион продажи = регион клиента в CRM после словаря (D-9); клиента нет в CRM — `client_not_in_crm`,
+  значение не из словаря — `unknown_value`; в обоих случаях регион продажи пустой («не определён»).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+from collections import defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from kp_analyst.config import REPO_ROOT
+from kp_analyst.etl.normalize import Dictionaries, load_dictionaries, parse_date
+
+DEFAULT_SOURCE = REPO_ROOT / "task" / "data" / "sales.db"
+DEFAULT_OUT = REPO_ROOT / "build" / "clean.db"
+UNKNOWN_REGION = "не определён"
+
+SALES_COLS = (
+    "order_id",
+    "line_no",
+    "order_date",
+    "client_id",
+    "product_id",
+    "qty",
+    "unit",
+    "price",
+    "amount",
+    "discount_pct",
+    "warehouse",
+    "status",
+    "manager_code",
+)
+
+SCHEMA = f"""
+CREATE TABLE sales (
+    order_id TEXT, line_no INTEGER, order_date TEXT, month TEXT, client_id INTEGER, product_id INTEGER,
+    qty REAL, unit TEXT, price REAL, amount REAL, discount_pct REAL, warehouse TEXT, status INTEGER,
+    status_class TEXT, in_revenue INTEGER, manager_code TEXT, region TEXT, source TEXT
+);
+CREATE TABLE clients (
+    client_id INTEGER PRIMARY KEY, client_name TEXT, channel_raw TEXT, region_raw TEXT, region TEXT,
+    manager_code TEXT, segment TEXT, created_at TEXT, is_active_raw TEXT, source TEXT
+);
+CREATE TABLE managers (
+    manager_code TEXT PRIMARY KEY, fio TEXT, region_raw TEXT, region TEXT, hire_date TEXT, fire_date TEXT,
+    source TEXT
+);
+CREATE TABLE products (
+    product_id INTEGER PRIMARY KEY, article TEXT, name TEXT, category TEXT, brand TEXT, unit TEXT,
+    weight REAL, pack_qty INTEGER, base_price REAL, is_active INTEGER, source TEXT
+);
+CREATE TABLE returns (
+    return_id TEXT PRIMARY KEY, return_date TEXT, month TEXT, order_id TEXT, product_id INTEGER, qty REAL,
+    amount REAL, reason_code TEXT, comment TEXT, source TEXT
+);
+CREATE TABLE dq_findings (
+    class TEXT, field TEXT, value TEXT, period TEXT, warehouse TEXT, source TEXT,
+    rows INTEGER, amount REAL, note TEXT
+);
+CREATE TABLE build_meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE INDEX sales_month_region ON sales(month, region);
+CREATE VIEW v_revenue_lines AS SELECT * FROM sales WHERE in_revenue = 1;
+CREATE VIEW v_revenue_month_region AS
+    SELECT month, COALESCE(region, '{UNKNOWN_REGION}') AS region,
+           SUM(amount) AS revenue, COUNT(*) AS lines
+    FROM sales WHERE in_revenue = 1 GROUP BY month, COALESCE(region, '{UNKNOWN_REGION}');
+"""
+
+
+def open_source_ro(path: Path) -> sqlite3.Connection:
+    """Источник заказчика — только чтение. Запись падает и на уровне файла, и на уровне соединения."""
+    if not path.exists():
+        raise FileNotFoundError(path)
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    conn.execute("PRAGMA query_only = ON")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _tables(conn: sqlite3.Connection) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def _rows(conn: sqlite3.Connection, table: str) -> Iterator[sqlite3.Row]:
+    if table in _tables(conn):
+        yield from conn.execute(f"SELECT rowid AS _rowid, * FROM {table} ORDER BY rowid")
+
+
+@dataclass
+class Findings:
+    """Агрегированные находки: ключ → [строк, сумма]. Строки данных сюда не попадают."""
+
+    data: dict[tuple[str, str, str, str, str, str, str], list[float]] = field(
+        default_factory=lambda: defaultdict(lambda: [0, 0.0])
+    )
+
+    def add(
+        self,
+        cls: str,
+        *,
+        field_name: str = "",
+        value: Any = "",
+        period: str | None = "",
+        warehouse: Any = "",
+        source: str = "",
+        amount: Any = 0.0,
+        note: str = "",
+    ) -> None:
+        key = (
+            cls,
+            field_name,
+            "" if value is None else str(value),
+            period or "",
+            "" if warehouse is None else str(warehouse),
+            source,
+            note,
+        )
+        bucket = self.data[key]
+        bucket[0] += 1
+        bucket[1] += float(amount or 0.0)
+
+    def rows(self) -> list[tuple[Any, ...]]:
+        out = []
+        for (cls, fld, val, period, wh, src, note), (n, amt) in sorted(self.data.items()):
+            out.append(
+                (cls, fld, val, period or None, wh or None, src or None, int(n), round(amt, 2), note or None)
+            )
+        return out
+
+
+@dataclass
+class BuildReport:
+    out: Path
+    sources: list[dict[str, Any]]
+    lines_in: int
+    lines_out: int
+    findings: dict[str, int]
+    revenue_total: float
+
+
+def _sales_payload(row: sqlite3.Row, date_iso: str | None) -> tuple[Any, ...]:
+    """То, что сравнивается при поиске дублей: все поля строки, дата — уже в ISO."""
+    return tuple(date_iso if c == "order_date" else row[c] for c in SALES_COLS)
+
+
+def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> BuildReport:
+    if not sources:
+        raise ValueError("нужен хотя бы один источник")
+    dicts = dicts or load_dictionaries()
+    findings = Findings()
+    meta_sources: list[dict[str, Any]] = []
+
+    clients: dict[int, dict[str, Any]] = {}
+    managers: dict[str, dict[str, Any]] = {}
+    products: dict[int, dict[str, Any]] = {}
+    returns: dict[str, dict[str, Any]] = {}
+    sales: dict[tuple[str, int], tuple[tuple[Any, ...], dict[str, Any]]] = {}
+    lines_in = 0
+
+    for idx, path in enumerate(sources):
+        name = f"{idx}:{path.name}"
+        conn = open_source_ro(path)
+        try:
+            if "sales_lines" not in _tables(conn):
+                raise ValueError(f"{path}: нет таблицы sales_lines")
+            n_src = 0
+            for r in _rows(conn, "clients"):
+                clients[int(r["client_id"])] = {**dict(r), "source": name}
+            for r in _rows(conn, "managers"):
+                managers[str(r["manager_code"])] = {**dict(r), "source": name}
+            for r in _rows(conn, "products"):
+                products[int(r["product_id"])] = {**dict(r), "source": name}
+            for r in _rows(conn, "returns"):
+                iso, _fmt = parse_date(r["return_date"])
+                returns[str(r["return_id"])] = {**dict(r), "return_date": iso, "source": name}
+            for r in _rows(conn, "sales_lines"):
+                n_src += 1
+                iso, fmt = parse_date(r["order_date"])
+                month = iso[:7] if iso else None
+                if fmt == "dmy":
+                    findings.add(
+                        "date_format",
+                        field_name="order_date",
+                        value="ДД.ММ.ГГГГ",
+                        period=month,
+                        warehouse=r["warehouse"],
+                        source=name,
+                        amount=r["amount"],
+                    )
+                elif fmt in ("unparsed", "empty"):
+                    findings.add(
+                        "date_unparsed",
+                        field_name="order_date",
+                        value=r["order_date"],
+                        warehouse=r["warehouse"],
+                        source=name,
+                        amount=r["amount"],
+                    )
+                key = (str(r["order_id"]), int(r["line_no"]))
+                payload = _sales_payload(r, iso)
+                record = {**{c: r[c] for c in SALES_COLS}, "order_date": iso, "month": month, "source": name}
+                if key in sales:
+                    prev_payload, prev = sales[key]
+                    if prev_payload == payload:
+                        findings.add(
+                            "duplicate_exact",
+                            field_name="order_id,line_no",
+                            period=month,
+                            warehouse=r["warehouse"],
+                            source=name,
+                            amount=r["amount"],
+                        )
+                        continue
+                    findings.add(
+                        "duplicate_conflict",
+                        field_name="order_id,line_no",
+                        period=month,
+                        warehouse=r["warehouse"],
+                        source=name,
+                        amount=r["amount"],
+                        note="оставлена строка из более позднего куска"
+                        if prev["source"] != name
+                        else "оставлена первая строка",
+                    )
+                    if prev["source"] == name:
+                        continue
+                sales[key] = (payload, record)
+            lines_in += n_src
+            meta_sources.append(
+                {"name": name, "file": path.name, "sha256": _sha256(path), "sales_lines": n_src}
+            )
+        finally:
+            conn.close()
+
+    # Регион клиента по словарю (D-7, D-9)
+    for c in clients.values():
+        c["region_norm"] = dicts.region(c.get("region"))
+    for m in managers.values():
+        m["region_norm"] = dicts.region(m.get("region"))
+
+    sales_rows = []
+    revenue_total = 0.0
+    for _payload, s in sales.values():
+        status_class, in_revenue = dicts.status.classify(s["status"])
+        if status_class == "unknown":
+            findings.add(
+                "unknown_status",
+                field_name="status",
+                value=s["status"],
+                period=s["month"],
+                warehouse=s["warehouse"],
+                source=s["source"],
+                amount=s["amount"],
+            )
+        client = clients.get(int(s["client_id"])) if s["client_id"] is not None else None
+        region = client["region_norm"] if client else None
+        if in_revenue:
+            if client is None:
+                findings.add(
+                    "client_not_in_crm",
+                    field_name="client_id",
+                    period=s["month"],
+                    warehouse=s["warehouse"],
+                    source=s["source"],
+                    amount=s["amount"],
+                )
+            elif region is None:
+                findings.add(
+                    "unknown_value",
+                    field_name="clients.region",
+                    value=client.get("region"),
+                    period=s["month"],
+                    warehouse=s["warehouse"],
+                    source=s["source"],
+                    amount=s["amount"],
+                    note="регион продажи не определён",
+                )
+            revenue_total += float(s["amount"] or 0.0)
+        sales_rows.append(
+            (
+                s["order_id"],
+                s["line_no"],
+                s["order_date"],
+                s["month"],
+                s["client_id"],
+                s["product_id"],
+                s["qty"],
+                s["unit"],
+                s["price"],
+                s["amount"],
+                s["discount_pct"],
+                s["warehouse"],
+                s["status"],
+                status_class,
+                int(in_revenue),
+                s["manager_code"],
+                region,
+                s["source"],
+            )
+        )
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    db = sqlite3.connect(tmp)
+    try:
+        db.executescript(SCHEMA)
+        db.executemany(f"INSERT INTO sales VALUES ({','.join('?' * 18)})", sales_rows)
+        db.executemany(
+            "INSERT INTO clients VALUES (?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    c["client_id"],
+                    c.get("client_name"),
+                    c.get("channel"),
+                    c.get("region"),
+                    c["region_norm"],
+                    c.get("manager_code"),
+                    c.get("segment"),
+                    c.get("created_at"),
+                    c.get("is_active"),
+                    c["source"],
+                )
+                for c in clients.values()
+            ],
+        )
+        db.executemany(
+            "INSERT INTO managers VALUES (?,?,?,?,?,?,?)",
+            [
+                (
+                    m["manager_code"],
+                    m.get("fio"),
+                    m.get("region"),
+                    m["region_norm"],
+                    m.get("hire_date"),
+                    m.get("fire_date"),
+                    m["source"],
+                )
+                for m in managers.values()
+            ],
+        )
+        db.executemany(
+            "INSERT INTO products VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    p["product_id"],
+                    p.get("article"),
+                    p.get("name"),
+                    p.get("category"),
+                    p.get("brand"),
+                    p.get("unit"),
+                    p.get("weight"),
+                    p.get("pack_qty"),
+                    p.get("base_price"),
+                    p.get("is_active"),
+                    p["source"],
+                )
+                for p in products.values()
+            ],
+        )
+        db.executemany(
+            "INSERT INTO returns VALUES (?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    r["return_id"],
+                    r["return_date"],
+                    r["return_date"][:7] if r["return_date"] else None,
+                    r.get("order_id"),
+                    r.get("product_id"),
+                    r.get("qty"),
+                    r.get("amount"),
+                    r.get("reason_code"),
+                    r.get("comment"),
+                    r["source"],
+                )
+                for r in returns.values()
+            ],
+        )
+        db.executemany("INSERT INTO dq_findings VALUES (?,?,?,?,?,?,?,?,?)", findings.rows())
+        meta = {
+            "built_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+            "sources": json.dumps(meta_sources, ensure_ascii=False),
+            "unknown_region_label": UNKNOWN_REGION,
+        }
+        db.executemany("INSERT INTO build_meta VALUES (?, ?)", meta.items())
+        db.commit()
+    finally:
+        db.close()
+    os.replace(tmp, out)
+
+    per_class: dict[str, int] = defaultdict(int)
+    for row in findings.rows():
+        per_class[row[0]] += row[6]
+    return BuildReport(out, meta_sources, lines_in, len(sales_rows), dict(per_class), round(revenue_total, 2))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Собрать clean.db из выгрузки (только чтение источника)")
+    parser.add_argument(
+        "--source",
+        action="append",
+        type=Path,
+        help="кусок выгрузки (sqlite); можно несколько, порядок = от старых к новым",
+    )
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    args = parser.parse_args(argv)
+    env_sources = [Path(p) for p in os.environ.get("KP_SOURCES", "").split(os.pathsep) if p]
+    sources = args.source or env_sources or [DEFAULT_SOURCE]
+    report = build(sources, args.out)
+    print(f"clean.db: {report.out}")
+    for s in report.sources:
+        print(f"  источник {s['name']}: {s['sales_lines']} строк продаж, sha256 {s['sha256'][:12]}…")
+    print(f"  строк продаж: на входе {report.lines_in}, в clean.db {report.lines_out}")
+    total = f"{report.revenue_total:,.2f}".replace(",", " ")
+    print(f"  выручка (D-20), всего: {total} ₽")
+    for cls, n in sorted(report.findings.items()):
+        print(f"  находка {cls}: {n} строк")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
