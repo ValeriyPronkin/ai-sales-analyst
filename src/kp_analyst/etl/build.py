@@ -15,6 +15,9 @@
   неустойчивые помечаются (`scale_suspect`); у строки — `scale_note`.
 - пропуски (I-03, D-35): рабочие дни склада без строк — `data_gap` на каждый задетый месяц; value — весь
   пропуск `ГГГГ-ММ-ДД..ГГГГ-ММ-ДД`, note — пропущенных рабочих дней в этом месяце; строк и суммы нет.
+- единицы и доли скидки (I-04): строка не в единице каталога с ценой ×10^k к прайсу — `qty_norm`, `price_norm`,
+  `unit_norm` в единице каталога (`unit_converted`); скидка долей на складе в день — `discount_norm` в процентах
+  (`discount_fraction`). `amount` не меняется; note находки — первый и последний день `ГГГГ-ММ-ДД..ГГГГ-ММ-ДД`.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from typing import Any
 from kp_analyst.config import REPO_ROOT
 from kp_analyst.detectors.gaps import find_gaps
 from kp_analyst.detectors.scale import detect_and_fix
+from kp_analyst.detectors.units import normalize_discounts, normalize_units
 from kp_analyst.etl.normalize import Dictionaries, load_dictionaries, parse_date
 
 DEFAULT_SOURCE = REPO_ROOT / "task" / "data" / "sales.db"
@@ -62,7 +66,8 @@ CREATE TABLE sales (
     order_id TEXT, line_no INTEGER, order_date TEXT, month TEXT, client_id INTEGER, product_id INTEGER,
     qty REAL, unit TEXT, price REAL, amount REAL, discount_pct REAL, warehouse TEXT, status INTEGER,
     status_class TEXT, in_revenue INTEGER, manager_code TEXT, region TEXT, source TEXT, scale_note TEXT,
-    dup_dropped INTEGER, dup_amount REAL, dup_conflict INTEGER, date_dmy INTEGER
+    dup_dropped INTEGER, dup_amount REAL, dup_conflict INTEGER, date_dmy INTEGER,
+    qty_norm REAL, unit_norm TEXT, price_norm REAL, discount_norm REAL
 );
 CREATE TABLE clients (
     client_id INTEGER PRIMARY KEY, client_name TEXT, channel_raw TEXT, region_raw TEXT, region TEXT,
@@ -334,6 +339,24 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
             note=ev.date,
         )
 
+    # Единицы и доли скидки (I-04): нормализованные колонки рядом с исходными, сумма не меняется
+    catalog = {pid: (p.get("unit"), p.get("base_price")) for pid, p in products.items()}
+    for cls, field_name, events in (
+        ("unit_converted", "unit,qty,price", normalize_units((rec for _p, rec in sales.values()), catalog)),
+        ("discount_fraction", "discount_pct", normalize_discounts(rec for _p, rec in sales.values())),
+    ):
+        for ne in events:
+            findings.add_many(
+                cls,
+                ne.lines,
+                ne.amount,
+                field_name=field_name,
+                value=ne.label,
+                period=ne.month,
+                warehouse=ne.warehouse,
+                note=f"{ne.first}..{ne.last}",
+            )
+
     # Пропуски в данных (I-03): только находка, строки не меняются
     gaps = find_gaps(rec for _p, rec in sales.values())
     for gap in gaps:
@@ -411,6 +434,10 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                 s.get("dup_amount", 0.0),
                 s.get("dup_conflict", 0),
                 s.get("date_dmy", 0),
+                s.get("qty_norm", s["qty"]),
+                s.get("unit_norm", s["unit"]),
+                s.get("price_norm", s["price"]),
+                s.get("discount_norm", s["discount_pct"]),
             )
         )
 
@@ -420,7 +447,7 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
     db = sqlite3.connect(tmp)
     try:
         db.executescript(SCHEMA)
-        db.executemany(f"INSERT INTO sales VALUES ({','.join('?' * 23)})", sales_rows)
+        db.executemany(f"INSERT INTO sales VALUES ({','.join('?' * 27)})", sales_rows)
         db.executemany(
             "INSERT INTO clients VALUES (?,?,?,?,?,?,?,?,?,?)",
             [

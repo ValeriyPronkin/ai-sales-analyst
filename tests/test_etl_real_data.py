@@ -164,3 +164,22 @@ def test_duplicates_found_on_real_export(tmp_path: Path) -> None:
     ).fetchall()
     conn.close()
     assert found == [("duplicate_exact", "2026-03-16", "2026-03-21", "W02", 705, 2551723.0)]
+
+
+def test_units_and_discount_fractions_on_real_export(tmp_path: Path) -> None:
+    """I-04: граммы — склад СК3 с 11.2025 (eval п.10), скидка долей — W03 с 01.07.2026 (eval п.9). Выручку не меняют.
+
+    Детекторы не знают ни складов, ни дат, ни единиц — тест сверяет их находки с эталоном.
+    """
+    out = tmp_path / "clean.db"
+    build([DEFAULT_SOURCE], out, load_dictionaries())
+    conn = sqlite3.connect(out)
+    found = conn.execute(
+        "SELECT class, GROUP_CONCAT(DISTINCT warehouse), MIN(substr(note, 1, 10)), SUM(rows) FROM dq_findings "
+        "WHERE class IN ('unit_converted', 'discount_fraction') GROUP BY class ORDER BY class"
+    ).fetchall()
+    left = conn.execute("SELECT COUNT(*) FROM sales WHERE discount_norm > 0 AND discount_norm < 1").fetchone()
+    drift = conn.execute("SELECT COUNT(*) FROM sales WHERE ABS(qty_norm * price_norm - qty * price) > 0.01").fetchone()
+    conn.close()
+    assert found == [("discount_fraction", "W03", "2026-07-01", 3664), ("unit_converted", "СК3", "2025-11-01", 728)]
+    assert left == (0,) and drift == (0,)
