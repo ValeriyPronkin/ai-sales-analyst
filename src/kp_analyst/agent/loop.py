@@ -55,6 +55,7 @@ from kp_analyst.metrics.query import (
     query,
 )
 from kp_analyst.metrics.returns import RETURN_DIMS, ReturnsResult, returns_breakdown
+from kp_analyst.metrics.tonnage import TonnageResult, tonnage
 
 MAX_STEPS = 6
 DEADLINE_S = 120.0  # D-23: жёсткий потолок на вопрос
@@ -64,6 +65,7 @@ PLAN_TOOL = "plan_fact"
 CLIENTS_TOOL = "count_clients"
 MANAGERS_TOOL = "list_managers"
 RETURNS_TOOL = "returns_breakdown"
+TONNAGE_TOOL = "query_tonnage"
 
 _DIM_LIST = list(DIMENSIONS)
 _FILTER_VALUE = {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
@@ -264,8 +266,33 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": TONNAGE_TOOL,
+            "description": (
+                "Тоннаж (вес проданного, т) за период — итог или разбивка по измерению; расчётный, из справочного "
+                "веса товаров; строки без веса — no_weight. Для вопросов «сколько тонн», «в весе», «тоннаж»."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "by": {"type": "string", "enum": _DIM_LIST, "description": "Разбивка. Пусто — итог."},
+                    "filters": {
+                        "type": "object",
+                        "description": "Срез: измерение → значение или список.",
+                        "properties": {d: _FILTER_VALUE for d in _DIM_LIST},
+                        "additionalProperties": False,
+                    },
+                    "month_from": {"type": "string", "description": "Первый месяц, ГГГГ-ММ, включительно."},
+                    "month_to": {"type": "string", "description": "Последний месяц, ГГГГ-ММ, включительно."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
-TOOL_NAMES = {TOOL_NAME, COMPARE_TOOL, PLAN_TOOL, CLIENTS_TOOL, MANAGERS_TOOL, RETURNS_TOOL}
+TOOL_NAMES = {TOOL_NAME, COMPARE_TOOL, PLAN_TOOL, CLIENTS_TOOL, MANAGERS_TOOL, RETURNS_TOOL, TONNAGE_TOOL}
 
 SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьютора. Отвечаешь руководителям филиалов по-русски, коротко и по делу.
 
@@ -282,7 +309,7 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…). Род менеджера не известен — \
 строй фразы без рода: «manager#M1 — увольнение 2026-05-29», «у manager#M1 выручка 0», а не «уволен/уволена».
 5. Считаешь только то, что дают инструменты: выручку, её сравнение по периодам и срезам, средний чек (avg_check — \
-на заказ, avg_per_client — на клиента), возвраты, выполнение плана, клиентов, менеджеров, возвраты в \
+на заказ, avg_per_client — на клиента), тоннаж, возвраты, выполнение плана, клиентов, менеджеров, возвраты в \
 разрезе. Если вопрос о \
 другом показателе — сверься со списком «Что есть в выгрузке» ниже. Нужные поля там есть, а инструмента нет — \
 скажи «этот показатель я пока не считаю», назови поля выгрузки, из которых он считается, и что можешь посчитать \
@@ -763,6 +790,7 @@ METRIC_TEXT = {
     "clients": "число клиентов",
     "managers": "менеджеры",
     "returns": "возвраты",
+    "tonnage": "тоннаж",
 }
 # Метрики, которые может вернуть инструмент, — и только они допустимы в контексте разговора (Б-1, D-52)
 CONTEXT_METRICS = frozenset(METRIC_TEXT)
@@ -798,6 +826,8 @@ def trace_line(passport: dict[str, Any]) -> str:
     total = passport.get("total")
     rub = f"{total:,.2f}".replace(",", " ").replace(".", ",") if isinstance(total, int | float) else "—"
     label = "в среднем за месяц" if passport.get("total_per_month") else ""
+    if passport.get("metric") == "tonnage":
+        return f"{what} → {str(passport.get('total')).replace('.', ',')} т"
     if passport.get("metric") == "returns":
         return f"{what} → {rub} ₽"
     if passport.get("metric") == "managers":
@@ -1005,6 +1035,21 @@ def run_plan_fact(arguments: str | dict[str, Any] | None) -> PlanFactResult:
     return plan_fact(
         filters=args.get("filters") or None,
         by=None if by == "total" else str(by),
+        month_from=args.get("month_from") or None,
+        month_to=args.get("month_to") or None,
+    )
+
+
+def run_tonnage(arguments: str | dict[str, Any] | None) -> TonnageResult:
+    args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    if not isinstance(args, dict):
+        raise QueryError("аргументы инструмента — объект")
+    unknown = set(args) - {"by", "filters", "month_from", "month_to"}
+    if unknown:
+        raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
+    return tonnage(
+        filters=args.get("filters") or None,
+        by=args.get("by") or None,
         month_from=args.get("month_from") or None,
         month_to=args.get("month_to") or None,
     )
@@ -1339,7 +1384,24 @@ class Agent:
         if name not in TOOL_NAMES:
             return {"error": f"нет инструмента {name!r}; есть {', '.join(sorted(TOOL_NAMES))}"}
         try:
-            if name == RETURNS_TOOL:
+            if name == TONNAGE_TOOL:
+                tr = run_tonnage(fn.get("arguments"))
+                payload = {"tool": TONNAGE_TOOL, **tr.payload()}
+                hp = (
+                    {**tr.passport, "outcome": tr.outcome}
+                    if tr.passport
+                    else {
+                        "metric": "tonnage",
+                        "outcome": tr.outcome,
+                        "filters": tr.filters,
+                        "by": [],
+                        "period": tr.period,
+                        "caveats": tr.caveats,
+                    }
+                )
+                passports.append(hp)
+                self._trace.append(trace_line(hp))
+            elif name == RETURNS_TOOL:
                 rr = run_returns(fn.get("arguments"))
                 payload = {"tool": RETURNS_TOOL, **rr.payload()}
                 hp = (
