@@ -150,3 +150,27 @@ def test_context_keeps_cohort_and_focus() -> None:
         clean_context({**ctx, "focus": {"sql": "DROP TABLE sales"}})
     line = understood_text({**ctx, "filters": {"region": ["Альфа"]}})
     assert line == f"Понял как: Альфа, клиенты {M1} (покупали в январь 2025), январь — март 2025, выручка по клиентам"
+
+
+@pytest.mark.parametrize("manager_dim", ["manager", "crm_manager"])
+def test_client_churn_with_manager_filter_is_cohort_by_code(db: Path, manager_dim: str) -> None:
+    """D-50: «её клиенты ушли» — по всем менеджерам, даже если модель дала фильтр manager, а не cohort.
+
+    11 перешёл к M2 — не ушёл; 12 и 13 ушли. Без когорты по фильтру M1 «ушли» бы все трое.
+    """
+    r = compare(
+        by="client",
+        a_from="2025-01",
+        a_to="2025-01",
+        b_from="2025-02",
+        b_to="2025-03",
+        filters={"region": "Альфа", manager_dim: M1},
+    )
+    assert (r.lost["count"], r.lost["of"], r.lost["a"]) == (2, 3, 300.0)
+    assert r.passport["cohort"] == {"filters": {manager_dim: [M1]}, "month_from": "2025-01", "month_to": "2025-01"}
+    assert r.b.passport.caveats[0].startswith("Клиенты менеджера считаются когортой")
+    # по менеджерам (не по клиентам) фильтр остаётся фильтром: выручка M1 в B — 0
+    by_mgr = compare(
+        by="manager", a_from="2025-01", a_to="2025-01", b_from="2025-02", b_to="2025-03", filters={"manager": M1}
+    )
+    assert by_mgr.passport["cohort"] is None and by_mgr.b.total == 0

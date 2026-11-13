@@ -29,6 +29,7 @@ from kp_analyst.metrics.query import (
     slice_where,
 )
 
+COHORT_AUTO_PREFIX = "Клиенты менеджера считаются когортой"
 FORMULA = (
     "Изменение = выручка периода B − выручка периода A по тем же правилам выручки и тому же срезу. "
     "Изменения групп, падение (сумма упавших), рост (сумма выросших) и доли — в среднем за месяц периода; "
@@ -88,11 +89,26 @@ def compare(
     b_from, b_to = _period(b_from, b_to)
     limit = max(1, min(int(limit), MAX_LIMIT))
     db = db or clean_db_path()
+    auto_note = None
+    flt_in = _normalize_filters(filters)
+    if by == "client" and not cohort and any(d in flt_in for d in MANAGER_DIMS):
+        # «Её клиенты ушли» (D-50): клиенты менеджера — когорта периода A, их покупки в B — у любого менеджера.
+        # Иначе после ухода менеджера «ушли» бы все, включая тех, кто перешёл к другому. Решает код, не модель.
+        cohort = {"filters": {d: v for d, v in flt_in.items() if d in MANAGER_DIMS}}
+        filters = {d: v for d, v in flt_in.items() if d not in MANAGER_DIMS} or None
+        auto_note = (
+            f"{COHORT_AUTO_PREFIX}: клиенты, покупавшие через "
+            + ", ".join(v for d in MANAGER_DIMS for v in flt_in.get(d, []))
+            + f" в {a_from}..{a_to}; их покупки в {b_from}..{b_to} считаются у любого менеджера — «ушёл» значит "
+            "«нет покупок вообще», перешедшие к другому менеджеру не ушли."
+        )
     if cohort and not (cohort.get("month_from") or cohort.get("month_to")):
         cohort = {**cohort, "month_from": a_from, "month_to": a_to}  # по умолчанию когорта — из периода A
     coh = Cohort.parse(cohort)
     a = query(filters=filters, month_from=a_from, month_to=a_to, db=db, cohort=coh)
     b = query(filters=filters, month_from=b_from, month_to=b_to, db=db, cohort=coh)
+    if auto_note:
+        b.passport.caveats.insert(0, auto_note)
     cov_from, cov_to = a.passport.data_coverage["month_from"], a.passport.data_coverage["month_to"]
     # месяцы периода внутри данных: «с июня по сей день» не делится на месяцы, которых в выгрузке нет
     ma = months_in(max(a_from, cov_from or a_from), min(a_to, cov_to or a_to))
