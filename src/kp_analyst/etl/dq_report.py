@@ -66,6 +66,55 @@ class SpikeItem:
     candidate: bool = False  # только линейная (чувствительная) модель — «кандидат, проверить» (D-62)
 
 
+SUMMARY_LABELS = {
+    "duplicate_exact": "дубли строк (исключены)",
+    "duplicate_conflict": "один ключ строки, разное содержимое (оставлена одна)",
+    "date_format": "даты не в ISO (приведены)",
+    "scale_fixed": "сбой масштаба цены (исправлен)",
+    "scale_suspect": "подозрение на масштаб цены (не исправлено)",
+    "data_gap": "пропуски выгрузки (дни склада без строк)",
+    "unit_converted": "строки не в единице каталога (переведены)",
+    "discount_fraction": "скидка долями, а не % (переведена)",
+    "unknown_status": "неизвестный статус (не в выручке)",
+    "plan_versions": "несколько версий плана в месяце",
+    "plan_unparsed": "нераспознанные строки плана",
+    **CLASSES,
+    "returns_spike": "всплеск возвратов (в ответах)",
+    "returns_spike_candidate": "всплеск возвратов — кандидат, проверить",
+}
+
+
+NOT_REVENUE = {
+    "scale_fixed": "снято завышение",
+    "scale_suspect": "возможное завышение",
+    "returns_spike": "возвратов",
+    "returns_spike_candidate": "возвратов",
+}
+
+
+def summary(db: Path = DEFAULT_OUT) -> list[tuple[str, str, int, float, float, int]]:
+    """Все классы находок сборки: строк, сумма, доля выручки — сводка в начале отчёта."""
+    conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        (total,) = conn.execute("SELECT COALESCE(SUM(amount), 0) FROM sales WHERE in_revenue = 1").fetchone()
+        rows = conn.execute(
+            "SELECT class, SUM(rows), SUM(amount), COUNT(*) FROM dq_findings GROUP BY class ORDER BY SUM(rows) DESC"
+        ).fetchall()
+    finally:
+        conn.close()
+    return [
+        (
+            c,
+            SUMMARY_LABELS.get(c, c),
+            int(n or 0),
+            float(a or 0),
+            float(a or 0) / total * 100 if total else 0.0,
+            int(k),
+        )
+        for c, n, a, k in rows
+    ]
+
+
 def spikes(db: Path = DEFAULT_OUT, min_share: float | None = None) -> list[SpikeItem]:
     """Всплески возвратов (П-26, D-55): все находки детектора, в том числе ниже порога ответа."""
     threshold = load_dictionaries().caveat_min_share if min_share is None else min_share
@@ -102,9 +151,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args(argv)
+    print(f"Качество данных: {args.db}\n\nСводка находок сборки (все классы):")
+    for cls, label, n, amount, share, n_found in summary(args.db):
+        rub = f"{amount:,.0f}".replace(",", " ")
+        if cls in NOT_REVENUE:  # сумма не выручка строк: снятое завышение, возвраты
+            money = f", {NOT_REVENUE[cls]} {rub} ₽" if amount else ""
+        else:
+            money = f", {rub} ₽ ({share:.2f} % выручки)" if amount else ""
+        what = f"{n} строк" if n else f"{n_found} находок"
+        print(f"- {label}: {what}{money}")
     items = report(args.db)
+    print("\nНезнакомые и висячие значения (с подсказкой сопоставления):")
     if not items:
-        print("Незнакомых и висячих значений нет.")
+        print("- нет")
     for it in items:
         what = f"{CLASSES[it.cls]} · {it.field}" + (f" = «{it.value}»" if it.value else "")
         money = f"{it.amount:,.0f} ₽ ({it.share_pct:.2f} % выручки)".replace(",", " ") if it.amount else "без выручки"
