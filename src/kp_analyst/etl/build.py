@@ -149,9 +149,7 @@ class Findings:
     def rows(self) -> list[tuple[Any, ...]]:
         out = []
         for (cls, fld, val, period, wh, src, note), (n, amt) in sorted(self.data.items()):
-            out.append(
-                (cls, fld, val, period or None, wh or None, src or None, int(n), round(amt, 2), note or None)
-            )
+            out.append((cls, fld, val, period or None, wh or None, src or None, int(n), round(amt, 2), note or None))
         return out
 
 
@@ -253,9 +251,7 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                         continue
                 sales[key] = (payload, record)
             lines_in += n_src
-            meta_sources.append(
-                {"name": name, "file": path.name, "sha256": _sha256(path), "sales_lines": n_src}
-            )
+            meta_sources.append({"name": name, "file": path.name, "sha256": _sha256(path), "sales_lines": n_src})
         finally:
             conn.close()
 

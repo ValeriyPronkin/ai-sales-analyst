@@ -5,12 +5,12 @@ description = "ИИ-аналитик продаж: вопросы обычным
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
+    "httpx>=0.27",
     "uvicorn>=0.30",
 ]
 
 [dependency-groups]
 dev = [
-    "httpx>=0.27",
     "mypy>=1.11",
     "pytest>=8.3",
     "ruff>=0.6",
@@ -24,7 +24,7 @@ build-backend = "hatchling.build"
 packages = ["src/kp_analyst"]
 
 [tool.ruff]
-line-length = 110
+line-length = 120
 target-version = "py311"
 src = ["src", "scripts", "tests"]
 
@@ -37,6 +37,7 @@ ignore = ["RUF001", "RUF002", "RUF003"]  # кириллица в строках 
 # через параметры. SQL, который пишет модель, проверяет отдельный валидатор run_sql (I-10).
 "tests/**" = ["S101", "S608"]
 "src/kp_analyst/etl/**" = ["S608"]
+"src/kp_analyst/metrics/**" = ["S608"]  # выражения только из DIMENSIONS, значения — параметрами
 
 [tool.mypy]
 python_version = "3.11"

@@ -53,12 +53,8 @@ def check(root: Path) -> list[str]:
     tp_path = root / "THIRD_PARTY.md"
     rows = listed(tp_path.read_text(encoding="utf-8")) if tp_path.exists() else {}
     errors = [f"нет в THIRD_PARTY.md: {name}" for name in sorted(deps - rows.keys())]
-    errors += [
-        f"лишняя строка в THIRD_PARTY.md (нет в pyproject): {name}" for name in sorted(rows.keys() - deps)
-    ]
-    errors += [
-        f"не указана лицензия: {name}" for name, lic in sorted(rows.items()) if name in deps and not lic
-    ]
+    errors += [f"лишняя строка в THIRD_PARTY.md (нет в pyproject): {name}" for name in sorted(rows.keys() - deps)]
+    errors += [f"не указана лицензия: {name}" for name, lic in sorted(rows.items()) if name in deps and not lic]
     return errors
 
 

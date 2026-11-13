@@ -44,9 +44,7 @@ def test_revenue_by_month_region_matches_independent_sql(tmp_path: Path) -> None
     src.close()
 
     conn = sqlite3.connect(out)
-    actual = {
-        (m, r): v for m, r, v in conn.execute("SELECT month, region, revenue FROM v_revenue_month_region")
-    }
+    actual = {(m, r): v for m, r, v in conn.execute("SELECT month, region, revenue FROM v_revenue_month_region")}
     conn.close()
     assert actual.keys() == expected.keys()
     for key, value in expected.items():
