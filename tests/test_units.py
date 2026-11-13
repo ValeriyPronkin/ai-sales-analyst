@@ -43,7 +43,16 @@ def export(path: Path, seed: int) -> None:
         "UPDATE sales_lines SET unit = 'кг', qty = qty / 1000.0, price = price * 1000 WHERE product_id = ?",
         (GRAM_PRODUCT,),
     )
-    run(path, "UPDATE sales_lines SET discount_pct = (ABS(RANDOM()) % 15) + 1 WHERE ABS(RANDOM()) % 2 = 0")
+    # скидки — от seed, а не от RANDOM() SQLite: иначе данные теста разные в каждом прогоне
+    rnd = random.Random(seed)
+    conn = sqlite3.connect(path)
+    rowids = [r[0] for r in conn.execute("SELECT rowid FROM sales_lines ORDER BY rowid")]
+    conn.executemany(
+        "UPDATE sales_lines SET discount_pct = ? WHERE rowid = ?",
+        [(rnd.randint(1, 15), rid) for rid in rowids if rnd.random() < 0.5],
+    )
+    conn.commit()
+    conn.close()
 
 
 def mutation(rnd: random.Random) -> tuple[str, str]:
@@ -152,3 +161,19 @@ def test_sparse_day_follows_neighbours_and_all_fractions_left_alone() -> None:
     assert all(r["discount_norm"] == 5.0 for r in lines)  # одиночный день между «долями» — тоже доля
     only_fractions = [rec("2025-01-01", 0.05) for _ in range(10)]
     assert normalize_discounts(only_fractions) == []  # сравнивать не с чем — не меняем
+
+
+def test_switch_day_with_few_lines_decided_by_own_values() -> None:
+    """День переключения на доли с 1 строкой: сосед до — проценты, после — доли → решает сам день (CI 13.11)."""
+    recs: list[dict[str, Any]] = []
+    for d, vals in (
+        ("2025-03-01", [5, 7, 10, 3]),
+        ("2025-03-02", [4, 6, 8]),
+        ("2025-03-03", [0.05]),
+        ("2025-03-04", [0.04, 0.06, 0.1]),
+        ("2025-03-05", [0.07, 0.03, 0.05]),
+    ):
+        recs += [{"warehouse": "W", "order_date": d, "month": d[:7], "discount_pct": v, "amount": 1.0} for v in vals]
+    (ev,) = normalize_discounts(recs)
+    assert (ev.first, ev.lines) == ("2025-03-03", 7)
+    assert [r["discount_norm"] for r in recs if r["order_date"] == "2025-03-03"] == [5.0]

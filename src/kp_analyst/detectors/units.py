@@ -109,11 +109,16 @@ def normalize_discounts(lines: Iterable[dict[str, Any]]) -> list[NormEvent]:
                 continue
             before = next((verdict[(wh, d)] for d in reversed(days[:i]) if verdict[(wh, d)] is not None), None)
             after = next((verdict[(wh, d)] for d in days[i + 1 :] if verdict[(wh, d)] is not None), None)
-            # мало строк: доли, если доли и до, и после; на краю данных — как единственный сосед
+            # мало строк: как соседи, если они согласны; на краю данных — как единственный сосед;
+            # соседи расходятся (день переключения формата) — по своим строкам: все ли скидки дня < 1
+            day_recs = by_day[(wh, day)]
+            own = sum(1 for r in day_recs if 0 < float(r["discount_pct"]) < 1) / len(day_recs) >= STABLE_SHARE
             if before is None or after is None:
                 verdict[(wh, day)] = bool(before if after is None else after)
+            elif before != after:
+                verdict[(wh, day)] = own
             else:
-                verdict[(wh, day)] = before and after
+                verdict[(wh, day)] = before
 
     groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for (wh, day), day_recs in by_day.items():
