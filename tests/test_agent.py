@@ -521,3 +521,39 @@ def test_agent_says_month_absent_first(tmp_path: Path, clean_db: Path, monkeypat
         "Год не указан. Декабря 2025 в данных нет, выгрузка до 28.02.2025; декабрь 2024 — считаю его."
     )
     assert any(m["role"] == "system" and "2025-12" in m["content"] for m in mock.calls[0][1:])
+
+
+# --- квартал без года (D-51): то же правило, что месяц (D-31, D-47) -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("question", "chosen", "others", "absent"),
+    [
+        ("Какой процент возвратов за третий квартал?", "2026-07..2026-09", ("2025-07..2025-09",), None),
+        ("выручка в 3 квартале", "2026-07..2026-09", ("2025-07..2025-09",), None),
+        ("выручка за 3-й квартал", "2026-07..2026-09", ("2025-07..2025-09",), None),
+        ("Q2 по регионам", "2026-04..2026-06", ("2025-04..2025-06",), None),
+        ("в четвёртом квартале", "2025-10..2025-12", (), "2026-10..2026-12"),
+        ("IV квартал", "2025-10..2025-12", (), "2026-10..2026-12"),
+    ],
+)
+def test_quarter_without_year(question: str, chosen: str, others: tuple[str, ...], absent: str | None) -> None:
+    from kp_analyst.agent.question import month_without_year
+
+    a = month_without_year(question, "2024-12", "2026-10")
+    assert a is not None and (a.kind, a.chosen, a.others, a.absent) == ("quarter", chosen, others, absent)
+
+
+def test_quarter_with_year_or_absent_line() -> None:
+    from kp_analyst.agent.question import missing_years, month_without_year
+
+    assert month_without_year("выручка за третий квартал 2025", "2024-12", "2026-10") is None
+    assert month_without_year("сравни кварталы", "2024-12", "2026-10") is None
+    q4 = month_without_year("выручка в IV квартале", "2024-12", "2026-10")
+    assert q4 is not None and q4.absent_line("2026-10-31") == (
+        "Год не указан. IV квартала 2026 в данных нет целиком, выгрузка до 31.10.2026; IV квартал 2025 — считаю его."
+    )
+    q3 = month_without_year("третий квартал", "2024-12", "2026-10")
+    assert q3 is not None and q3.absent_line("2026-10-31") is None
+    assert "Год не указан — считаю 2026-07..2026-09" in q3.hint()
+    assert missing_years("Год не указан — считаю 2026-07..2026-09: 1,47 %.", q3) == ["2025-07..2025-09"]

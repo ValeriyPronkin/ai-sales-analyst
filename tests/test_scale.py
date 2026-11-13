@@ -203,3 +203,30 @@ def test_demo_mock_retells_scale_fix(tmp_path: Path, monkeypatch: pytest.MonkeyP
     r = build_agent("mock").ask("Какая выручка?")
     assert r.status == "ok", r.issues
     assert "Исправлен масштаб" in r.answer
+
+
+@pytest.mark.parametrize("seed", range(3), ids=lambda s: f"seed={s}")
+def test_scale_caveat_names_cities_via_warehouse(tmp_path: Path, seed: int) -> None:
+    """D-51: сбой масштаба склада — по городам (склад → клиент → регион); в срезе по городу — и «вне среза»."""
+    src = tmp_path / "src.db"
+    make_export(src, seed)
+    conn = sqlite3.connect(src)
+    conn.execute("INSERT INTO clients VALUES (2, 'ООО Бета', '', 'Опт', 'Бета', 'M7', 'A', '', '2024-01-01', '1')")
+    conn.execute("UPDATE sales_lines SET client_id = 2 WHERE CAST(substr(order_id, -1) AS INTEGER) % 2 = 0")
+    conn.commit()
+    conn.close()
+    _wh, _dates, _n = mutate(src, random.Random(1000 + seed), 100)
+    db = tmp_path / "clean.db"
+    build([src], db, DICTS)
+    c = sqlite3.connect(db)
+    expected = dict(
+        c.execute(
+            "SELECT region, COUNT(*) FROM sales WHERE scale_note IS NOT NULL AND in_revenue = 1 GROUP BY region"
+        ).fetchall()
+    )
+    c.close()
+    assert set(expected) == {"Альфа", "Бета"}
+    note = next(x for x in query(db=db).passport.caveats if x.startswith("Исправлен масштаб"))
+    assert f"Альфа — {expected['Альфа']} строк" in note and f"Бета — {expected['Бета']} строк" in note
+    alpha = next(x for x in query(filters={"region": "Альфа"}, db=db).passport.caveats if "масштаб" in x)
+    assert f"тот же сбой вне среза: Бета — {expected['Бета']} строк" in alpha

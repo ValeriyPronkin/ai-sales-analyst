@@ -591,17 +591,38 @@ def _scale_notes(conn: sqlite3.Connection, where_sql: str, params: list[Any]) ->
         span = _date_span(str(dates).split(","))
         rub = f"{float(amount or 0):,.0f}".replace(",", " ")
         kind, _, label = str(note).rpartition(" ")
+        # Какие города задел сбой (D-51): склад → регион продажи по клиенту; в срезе по городу — только он
+        by_city = conn.execute(
+            f"SELECT COALESCE(s.region, '{UNKNOWN_REGION}'), COUNT(*), SUM(s.amount) FROM sales s "
+            f"WHERE {where_sql} AND s.scale_note = ? AND s.warehouse = ? GROUP BY 1 ORDER BY 3 DESC",
+            [*params, note, wh],
+        ).fetchall()
+        cities = "; по городам: " + ", ".join(
+            f"{c} — {k} строк на {float(a or 0):,.0f} ₽".replace(",", " ") for c, k, a in by_city
+        )
+        days = str(dates).split(",")
+        outside = conn.execute(
+            f"SELECT COALESCE(s.region, '{UNKNOWN_REGION}'), COUNT(*), SUM(s.amount) FROM sales s "
+            "WHERE s.in_revenue = 1 AND s.scale_note = ? AND s.warehouse = ? AND s.order_date BETWEEN ? AND ? "
+            f"AND COALESCE(s.region, '{UNKNOWN_REGION}') NOT IN ({','.join('?' * len(by_city))}) "
+            "GROUP BY 1 ORDER BY 3 DESC",
+            [note, wh, min(days), max(days), *[c for c, _k, _a in by_city]],
+        ).fetchall()
+        if outside:
+            cities += "; тот же сбой вне среза: " + ", ".join(
+                f"{c} — {k} строк на {float(a or 0):,.0f} ₽".replace(",", " ") for c, k, a in outside
+            )
         if kind == FIXED_PREFIX:
             notes.append(
                 f"Исправлен масштаб: {n} строк, склад {wh}, {span}, {label} — в выгрузке цены были "
                 f"в {label.removeprefix('×1/')} раз выше обычных для этих товаров. После исправления эти строки "
-                f"дают {rub} ₽."
+                f"дают {rub} ₽{cities}."
             )
         else:
             notes.append(
                 f"Подозрение на масштаб цены: {n} строк, склад {wh}, {span} — часть цен около "
                 f"{label.replace('×1/', '×')} к обычным, но неустойчиво, поэтому не исправлены. Эти строки дают "
-                f"{rub} ₽, итог может быть завышен."
+                f"{rub} ₽, итог может быть завышен{cities}."
             )
     return notes
 

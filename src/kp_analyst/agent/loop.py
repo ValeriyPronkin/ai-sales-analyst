@@ -36,6 +36,7 @@ from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, MockProvider, RawDataError, Usage
 from kp_analyst.metrics.clients import CLIENT_DIMS, ClientsResult, count_clients
 from kp_analyst.metrics.compare import CompareResult, compare
+from kp_analyst.metrics.managers import ManagersResult, list_managers
 from kp_analyst.metrics.plan_fact import PLAN_DIMS, PlanFactResult, plan_fact
 from kp_analyst.metrics.query import (
     DIMENSIONS,
@@ -54,6 +55,7 @@ TOOL_NAME = "query_revenue"
 COMPARE_TOOL = "compare_revenue"
 PLAN_TOOL = "plan_fact"
 CLIENTS_TOOL = "count_clients"
+MANAGERS_TOOL = "list_managers"
 
 _DIM_LIST = list(DIMENSIONS)
 _FILTER_VALUE = {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
@@ -202,8 +204,32 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": MANAGERS_TOOL,
+            "description": (
+                "Справочник менеджеров: сколько работает сейчас (working) и сколько уволено (fired) — по региону или "
+                "всего; у каждого — manager#КОД, даты приёма и увольнения, строк продаж, последний месяц продаж, "
+                "клиентов в CRM; коды из продаж и CRM, которых нет в справочнике (not_in_directory). Для вопросов "
+                "«сколько менеджеров», «кто работает», «кто уволен»."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filters": {
+                        "type": "object",
+                        "description": "Срез: region → значение или список.",
+                        "properties": {"region": _FILTER_VALUE},
+                        "additionalProperties": False,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
-TOOL_NAMES = {TOOL_NAME, COMPARE_TOOL, PLAN_TOOL, CLIENTS_TOOL}
+TOOL_NAMES = {TOOL_NAME, COMPARE_TOOL, PLAN_TOOL, CLIENTS_TOOL, MANAGERS_TOOL}
 
 SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьютора. Отвечаешь руководителям филиалов по-русски, коротко и по делу.
 
@@ -220,7 +246,7 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…). Род менеджера не известен — \
 строй фразы без рода: «manager#M1 — увольнение 2026-05-29», «у manager#M1 выручка 0», а не «уволен/уволена».
 5. Считаешь только то, что дают инструменты: выручку, её сравнение по периодам и срезам, возвраты, выполнение \
-плана. Если вопрос о \
+плана, клиентов, менеджеров. Если вопрос о \
 другом показателе — сверься со списком «Что есть в выгрузке» ниже. Нужные поля там есть, а инструмента нет — \
 скажи «этот показатель я пока не считаю», назови поля выгрузки, из которых он считается, и что можешь посчитать \
 сейчас. «В данных нет» говори, только когда нужного поля в выгрузке действительно нет, и назови, чего не хватает. \
@@ -255,7 +281,9 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 версии (pct_if_used). Версии не складывай. «Не выполнили» — группы с met = false. \
 15. «Сколько клиентов / активных клиентов» — count_clients. Однозначного числа нет: назови одно число с явным \
 определением, остальные определения — по строке, и проблемы данных из caveats и mismatch (разнобой признака, \
-дубли по ИНН, расхождение признака с покупками).
+дубли по ИНН, расхождение признака с покупками). \
+16. «Сколько менеджеров», «кто работает» — list_managers: «сейчас» = working; уволенных назови отдельно с датой; \
+коды вне справочника (not_in_directory) — оговоркой, не в счёт работающих.
 
 Регионы в данных: {regions}. Данные покрывают месяцы {coverage}.
 
@@ -551,7 +579,12 @@ _BY_TEXT = {
     "manager": "менеджерам",
     "crm_manager": "менеджерам в CRM",
 }
-METRIC_TEXT = {"revenue": "выручка", "plan_fact": "выполнение плана", "clients": "число клиентов"}
+METRIC_TEXT = {
+    "revenue": "выручка",
+    "plan_fact": "выполнение плана",
+    "clients": "число клиентов",
+    "managers": "менеджеры",
+}
 _FILTER_TEXT = {
     "warehouse": "склад",
     "category": "категория",
@@ -583,6 +616,8 @@ def trace_line(passport: dict[str, Any]) -> str:
     total = passport.get("total")
     rub = f"{total:,.2f}".replace(",", " ").replace(".", ",") if isinstance(total, int | float) else "—"
     label = "в среднем за месяц" if passport.get("total_per_month") else ""
+    if passport.get("metric") == "managers":
+        return f"{what} → работают по справочнику: {passport.get('total')}"
     if passport.get("metric") == "clients":
         return f"{what} → активных по признаку CRM: {passport.get('total')}"
     if passport.get("metric") == "plan_fact":
@@ -643,7 +678,7 @@ def context_message(ctx: dict[str, Any]) -> str:
 def _primary(passports: list[dict[str, Any]], assumption: MonthAssumption | None) -> dict[str, Any] | None:
     if assumption:
         for p in passports:
-            if (p.get("period") or {}).get("month_from") == assumption.chosen:
+            if (p.get("period") or {}).get("month_from") == assumption.first_month:
                 return p
     compared = [p for p in passports if p.get("periods") and p.get("outcome") == "ok"]
     if compared:
@@ -775,6 +810,16 @@ def run_plan_fact(arguments: str | dict[str, Any] | None) -> PlanFactResult:
         month_from=args.get("month_from") or None,
         month_to=args.get("month_to") or None,
     )
+
+
+def run_managers(arguments: str | dict[str, Any] | None) -> ManagersResult:
+    args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    if not isinstance(args, dict):
+        raise QueryError("аргументы инструмента — объект")
+    unknown = set(args) - {"filters"}
+    if unknown:
+        raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
+    return list_managers(filters=args.get("filters") or None)
 
 
 def run_clients(arguments: str | dict[str, Any] | None) -> ClientsResult:
@@ -1011,7 +1056,24 @@ class Agent:
         if name not in TOOL_NAMES:
             return {"error": f"нет инструмента {name!r}; есть {', '.join(sorted(TOOL_NAMES))}"}
         try:
-            if name == CLIENTS_TOOL:
+            if name == MANAGERS_TOOL:
+                mr = run_managers(fn.get("arguments"))
+                payload = {"tool": MANAGERS_TOOL, **mr.payload()}
+                hp = (
+                    {**mr.passport, "outcome": mr.outcome}
+                    if mr.passport
+                    else {
+                        "metric": "managers",
+                        "outcome": mr.outcome,
+                        "filters": mr.filters,
+                        "by": [],
+                        "period": {},
+                        "caveats": mr.caveats,
+                    }
+                )
+                passports.append(hp)
+                self._trace.append(trace_line(hp))
+            elif name == CLIENTS_TOOL:
                 cr = run_clients(fn.get("arguments"))
                 payload = {"tool": CLIENTS_TOOL, **cr.payload()}
                 hp = (
