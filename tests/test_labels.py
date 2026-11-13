@@ -200,14 +200,46 @@ def test_gender_from_patronymic_reaches_model_not_fio(tmp_path: Path, db: Path) 
 
     from kp_analyst.metrics.query import gender_by_patronymic
 
-    assert gender_by_patronymic("Сидорова Ольга Ивановна") == "ж"
-    assert gender_by_patronymic("Сидоров Иван Олегович") == "м"
+    assert gender_by_patronymic("Сидорова Ольга Ивановна") == "женский"
+    assert gender_by_patronymic("Сидоров Иван Олегович") == "мужской"
     assert gender_by_patronymic("Сидоров") is None
     agent, mock = make_agent(
         tmp_path, db, scripted(tool_call({"filters": {"manager": "manager#M7"}}), text("manager#M7 — 2 000 ₽."))
     )
     agent.ask("Сколько продал Тестов?")
     payload = json.loads(next(m["content"] for m in mock.calls[-1] if m["role"] == "tool"))
-    assert payload["managers"]["manager#M7"]["gender"] == "м"
+    assert payload["managers"]["manager#M7"]["gender"] == "мужской"
     sent = json.dumps(mock.calls, ensure_ascii=False)
     assert "Пётр" not in sent and "Сергеевич" not in sent
+
+
+def test_gender_mark_never_reaches_human(tmp_path: Path, db: Path) -> None:
+    """08, п.3 (D-65): пометка рода для модели — «(ж)», «(женский)» — вырезается после подписи."""
+    agent, _ = make_agent(
+        tmp_path,
+        db,
+        scripted(
+            tool_call({"filters": {"manager": "manager#M7"}}),
+            text("Сильнее всего просел manager#M7 (м); у manager#M3 (женский род) — рост."),
+        ),
+    )
+    r = agent.ask("Кто сильнее всего просел?")
+    assert "(м)" not in r.answer and "(женский род)" not in r.answer
+    assert "Тестов П.С. — " not in r.answer and "Тестов П.С.;" in r.answer.replace(" ;", ";")
+
+
+def test_plan_by_manager_not_repeated_by_model(tmp_path: Path, db: Path) -> None:
+    """08, п.4 (D-65): строку «плана по менеджерам нет» пишет код — такое же предложение модели вырезается."""
+    from kp_analyst.agent.loop import PLAN_BY_MANAGER_LINE
+
+    agent, _ = make_agent(
+        tmp_path,
+        db,
+        scripted(
+            tool_call({}),
+            text("Плана по менеджерам в выгрузке нет, поэтому сравниваю с прошлым месяцем. Выручка — 2 000 ₽."),
+        ),
+    )
+    r = agent.ask("Кто из менеджеров не выполнил план?")
+    assert r.answer.count("Плана по менеджерам") == 1 and r.answer.splitlines()[0] == PLAN_BY_MANAGER_LINE
+    assert "Выручка — 2 000 ₽." in r.answer

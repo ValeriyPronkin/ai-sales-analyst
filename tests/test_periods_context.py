@@ -65,6 +65,11 @@ def test_no_relative_phrase() -> None:
         ("А в Казани?", True),
         ("по менеджерам", True),
         ("Возвраты фасованных круп за третий квартал по регионам", False),
+        # 08, п.2 (D-65): длинное уточнение с указательными словами о прошлом ответе — наследует
+        ("Покажи детализацию по тем клиентам, у которых возвраты больше пяти процентов закупок", True),
+        ("Какие товары чаще всего в этих возвратах и у каких менеджеров они оформлены", True),
+        ("Разложи такие возвраты по причинам и менеджерам за этот же период подробно", True),
+        ("Какая выручка у Казани по каналам за сентябрь 2026 с разбивкой по менеджерам", False),
         ("Сколько мы в Самаре наторговали в марте этого года?", False),
         ("Петрова, средний чек по бакалее к прошлому месяцу", False),
     ],
@@ -103,3 +108,17 @@ def test_relative_period_retry_when_wrong_month(
     r = agent.ask("Сколько продали по итогам прошлого месяца?")
     assert "2025-02" in mock.calls[2][-1]["content"]  # повтор с нужным периодом
     assert r.status == "ok" and "февраль 2025" in r.answer.splitlines()[0]
+
+
+def test_long_followup_with_reference_keeps_period(tmp_path: Path, clean_db: Path) -> None:
+    """08, п.2 (D-65): «Покажи детализацию по тем клиентам, у которых …» после вопроса за 2025-02 — контекст
+    (и период) уходит в модель; самостоятельный длинный вопрос без отсылок — нет."""
+    ctx = {"metric": "returns", "filters": {}, "month_from": "2025-02", "month_to": "2025-02", "by": ["region"]}
+    agent, mock = make_agent(tmp_path, clean_db, scripted(tool_call({}), text("Выручка — 2 000 ₽.")))
+    agent.ask("Покажи детализацию по тем клиентам, у которых возвраты больше пяти процентов закупок", context=ctx)
+    assert any(
+        "Контекст прошлого" in str(m.get("content")) and "2025-02" in str(m.get("content")) for m in mock.calls[0]
+    )
+    agent2, mock2 = make_agent(tmp_path, clean_db, scripted(tool_call({}), text("Выручка — 2 000 ₽.")))
+    agent2.ask("Какая выручка у Альфы по клиентам за весь период с разбивкой по месяцам", context=ctx)
+    assert not any("Контекст прошлого" in str(m.get("content")) for m in mock2.calls[0])

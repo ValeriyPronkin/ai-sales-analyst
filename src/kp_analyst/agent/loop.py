@@ -309,8 +309,9 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 период данных нет: скажи об этом и укажи период, за который данные есть (data_coverage).
 3. Если в caveats есть оговорки, которые меняют вывод, — перескажи их одной фразой с суммой, как есть. \
 Не пиши, что оговорка «не влияет» на итог: по данным это не проверить.
-4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…). Род менеджера — managers[код].gender \
-(«ж» / «м»): согласуй глаголы и местоимения («manager#M1 просела», «её клиенты»). Рода нет — фразы без рода: \
+4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…). Род менеджера — в справке о менеджерах \
+(женский / мужской): согласуй с ним глаголы и местоимения («manager#M1 просела», «её клиенты»); сам род в ответ не \
+пиши. Рода нет — фразы без рода: \
 «у manager#M1 наибольшее падение», «manager#M1 — увольнение 2026-05-29».
 5. Считаешь только то, что дают инструменты: выручку, её сравнение по периодам и срезам, средний чек (avg_check — \
 на заказ, avg_per_client — на клиента), тоннаж, возвраты, выполнение плана, клиентов, менеджеров, возвраты в \
@@ -474,6 +475,31 @@ RETRY_NAMES = (
     "ФИО менеджеров в справочнике есть — их показывает человеку код вместо manager#КОД; по фамилии менеджера ищет "
     "код до тебя. Не пиши, что фамилий нет или что менеджеры обозначены кодами. Называй менеджеров manager#КОД."
 )
+
+
+# Пометка рода для модели не должна попасть к человеку (08, п.3): «Шаблонова А.С. (ж)»
+GENDER_MARK = re.compile(
+    r"\s*\((?:ж|м|жен\.?|муж\.?|женский(?:\s+род)?|мужской(?:\s+род)?|род:\s*\w+)\)", re.IGNORECASE
+)
+# Модель пересказывает строку кода «плана по менеджерам нет» (08, п.4)
+PLAN_MGR_SAID = re.compile(
+    r"план\w*[^.\n]{0,60}?(?:по\s+менеджер|менеджер\w*)[^.\n]{0,60}?(?:нет|не\s+(?:задан|ведётся|ведется|ставится))|"
+    r"по\s+менеджерам\s+план\w*[^.\n]{0,30}?нет",
+    re.IGNORECASE,
+)
+
+
+def cut_sentences(text: str, pattern: re.Pattern[str]) -> str:
+    """Вырезать предложения, где есть pattern (строку с той же мыслью пишет код)."""
+    out_lines = []
+    for line in text.splitlines():
+        if not pattern.search(line):
+            out_lines.append(line)
+            continue
+        kept = "".join(m.group(0) for m in _SENTENCE.finditer(line) if not pattern.search(m.group(0))).strip()
+        if kept:
+            out_lines.append(kept)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
 
 
 def cut_checker_talk(text: str) -> str:
@@ -1419,7 +1445,8 @@ class Agent:
         said = rel or assumption
         absent = said.absent_line(data_last_date()) if said else None
         if plan_by_manager and result.status in ("ok", "unverified"):
-            result.answer = PLAN_BY_MANAGER_LINE + "\n" + result.answer
+            # строку пишет код — та же мысль от модели не повторяется (08, п.4, D-65)
+            result.answer = PLAN_BY_MANAGER_LINE + "\n" + cut_sentences(result.answer, PLAN_MGR_SAID)
         plan_alt = next((p["assumption"] for p in payloads if p.get("assumption")), None)
         if plan_alt and result.status in ("ok", "unverified"):
             # плана за период вопроса нет — взят ближайший год с планом; допущение пишет код (П-8, D-58)
@@ -1431,7 +1458,7 @@ class Agent:
             result.answer = "\n".join(res.assumptions) + "\n" + result.answer
         regions = ((result.understood or {}).get("filters") or {}).get("region") or []
         city = regions[0] if len(regions) == 1 else None
-        result.answer = self.llm.guard.pseudonymizer.reveal(result.answer, city)
+        result.answer = GENDER_MARK.sub("", self.llm.guard.pseudonymizer.reveal(result.answer, city))
         result.trace = [self.llm.guard.pseudonymizer.reveal(t, city) for t in self._trace]
         result.steps = steps
         result.seconds = round(self.clock() - started, 2)

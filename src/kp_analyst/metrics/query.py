@@ -290,15 +290,15 @@ def manager_info(conn: sqlite3.Connection, codes: set[str]) -> dict[str, dict[st
 
 
 def gender_by_patronymic(fio: Any) -> str | None:
-    """Род по отчеству: «-вна/-чна/кызы» → «ж», «-вич/-ич/оглы» → «м»; не понять — None (тогда фразы без рода)."""
+    """Род по отчеству: «-вна/-чна/кызы» → «женский», «-вич/-ич/оглы» → «мужской»; не понять — None."""
     parts = str(fio or "").split()
     if len(parts) < 3:
         return None
     p = parts[2].lower()
     if p.endswith(("вна", "чна", "кызы")):
-        return "ж"
+        return "женский"
     if p.endswith(("вич", "ич", "оглы")):
-        return "м"
+        return "мужской"
     return None
 
 
