@@ -97,6 +97,7 @@ class Dictionaries:
     channels: dict[str, str] = field(default_factory=dict)
     flags: dict[str, bool] = field(default_factory=dict)
     plan: PlanColumns | None = None
+    caveat_min_share: float = 0.01  # П-9: порог оговорок в тексте ответа, доля итога среза
 
     def region(self, raw: Any) -> str | None:
         return _lookup(self.regions, raw)

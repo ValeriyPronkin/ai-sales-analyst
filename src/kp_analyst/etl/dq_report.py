@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from kp_analyst.etl.build import DEFAULT_OUT
+from kp_analyst.etl.normalize import load_dictionaries
 
 CLASSES = {
     "unknown_value": "значение не из словаря",
@@ -51,6 +52,49 @@ def report(db: Path = DEFAULT_OUT) -> list[Item]:
     ]
 
 
+@dataclass(frozen=True)
+class SpikeItem:
+    slice: str
+    code: str
+    month: str
+    rows: int
+    amount: float
+    share: float  # доля выручки среза за месяц
+    norm: float
+    z: float | None
+    in_answer: bool  # дороже порога ответа (П-9) — называется в ответе; нет — только здесь
+
+
+def spikes(db: Path = DEFAULT_OUT, min_share: float | None = None) -> list[SpikeItem]:
+    """Всплески возвратов (П-26, D-55): все находки детектора, в том числе ниже порога ответа."""
+    threshold = load_dictionaries().caveat_min_share if min_share is None else min_share
+    conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT warehouse, value, period, rows, amount, note FROM dq_findings WHERE class = 'returns_spike'"
+        ).fetchall()
+    finally:
+        conn.close()
+    out = []
+    for sl, code, month, n, amount, note in rows:
+        share_s, norm_s, z_s = [*str(note).split("|"), "", "", ""][:3]
+        share = float(share_s or 0)
+        out.append(
+            SpikeItem(
+                str(sl),
+                str(code),
+                str(month),
+                int(n),
+                float(amount),
+                share,
+                float(norm_s or 0),
+                float(z_s) if z_s else None,
+                share >= threshold,
+            )
+        )
+    return sorted(out, key=lambda x: -x.share)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_OUT)
@@ -62,6 +106,17 @@ def main(argv: list[str] | None = None) -> int:
         what = f"{CLASSES[it.cls]} · {it.field}" + (f" = «{it.value}»" if it.value else "")
         money = f"{it.amount:,.0f} ₽ ({it.share_pct:.2f} % выручки)".replace(",", " ") if it.amount else "без выручки"
         print(f"- {what}: {it.rows} строк, {money}" + (f" — {it.hint}" if it.hint else ""))
+    found = spikes(args.db)
+    if found:
+        print(f"\nВсплески возвратов по коду причины ({sum(x.in_answer for x in found)} из {len(found)} — в ответах):")
+    for sp in found:
+        z = "код раньше не встречался" if sp.z is None else f"z = {sp.z:g}"
+        where = "в ответе" if sp.in_answer else "ниже порога ответа"
+        print(
+            f"- {sp.slice} · {sp.code} · {sp.month}: {sp.rows} возвратов, "
+            + f"{sp.amount:,.0f} ₽".replace(",", " ")
+            + f" — {sp.share * 100:.2f} % выручки среза (норма {sp.norm * 100:.2f} %, {z}); {where}"
+        )
     return 0
 
 

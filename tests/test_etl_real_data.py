@@ -259,3 +259,14 @@ def test_i09_metrics_on_real_export(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         1479,
     )
     assert c.mismatch["active_in_crm_without_purchases"] == 182 and c.mismatch["inactive_in_crm_with_purchases"] == 5
+
+
+def test_returns_spike_on_real_export(tmp_path: Path) -> None:
+    """П-26 (D-55): на выгрузке детектор находит R07 в 2026-10 — в Уфе и по компании; детектор не знает ни
+    кодов, ни регионов, ни месяцев (D-11). Число находок — для сверки с D-55, не цель."""
+    from kp_analyst.etl.dq_report import spikes
+
+    out = tmp_path / "clean.db"
+    build([DEFAULT_SOURCE], out, load_dictionaries())
+    found = {(s.slice, s.code, s.month) for s in spikes(out) if s.in_answer}
+    assert {("Уфа", "R07", "2026-10"), ("вся компания", "R07", "2026-10")} <= found

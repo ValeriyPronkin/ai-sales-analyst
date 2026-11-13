@@ -16,6 +16,7 @@ from kp_analyst.agent.loop import (
     CONTEXT_METRICS,
     MANAGERS_TOOL,
     PLAN_TOOL,
+    RETURNS_TOOL,
     TOOL_NAME,
     TOOL_NAMES,
 )
@@ -32,6 +33,7 @@ FIRST: dict[str, tuple[str, dict[str, Any], str]] = {
     PLAN_TOOL: ("plan_fact", {"month_from": "2025-01", "month_to": "2025-01"}, "Не выполнила Бета."),
     CLIENTS_TOOL: ("clients", {}, "Клиенты посчитаны."),
     MANAGERS_TOOL: ("managers", {}, "Менеджеры посчитаны."),
+    RETURNS_TOOL: ("returns", {"by": "region", "month_from": "2025-01", "month_to": "2025-02"}, "Возвраты посчитаны."),
 }
 
 

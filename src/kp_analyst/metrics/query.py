@@ -360,6 +360,9 @@ def query(
         caveats, estimates = _gap_notes(conn, flt_where, flt_params, month_from, month_to)
         caveats = caveats_pre + caveats
         caveats += _caveats(conn, where_sql, params, month_from, month_to, cov_min, cov_max, total, flt)
+        region_one = flt["region"][0] if len(flt.get("region", [])) == 1 else None
+        if not flt or set(flt) <= {"region", "month"}:
+            caveats += spike_notes(conn, region_one, month_from, month_to, load_dictionaries().caveat_min_share)
         returns = _returns(conn, flt, month_from, month_to)
         if total > 0 and returns["amount"]:
             # доля возвратов к выручке того же среза и периода — считает код (I-09, D-49)
@@ -579,6 +582,36 @@ def _date_span(dates: list[str]) -> str:
     return ", ".join(out)
 
 
+SPIKE_PREFIX = "Всплеск возвратов"
+
+
+def spike_notes(
+    conn: sqlite3.Connection, region: str | None, month_from: str | None, month_to: str | None, min_share: float
+) -> list[str]:
+    """Всплески возвратов по коду причины (П-26, D-55) в срезе (регион или вся компания) за период — только
+    существенные (доля выручки среза ≥ порога П-9); остальные — только в dq_report."""
+    from kp_analyst.detectors.returns_spike import ALL
+
+    rows = conn.execute(
+        "SELECT value, period, amount, note FROM dq_findings WHERE class = 'returns_spike' AND warehouse = ? "
+        "AND period >= ? AND period <= ? ORDER BY period, amount DESC",
+        (region or ALL, month_from or "0000-00", month_to or "9999-99"),
+    ).fetchall()
+    out = []
+    for code, month, amount, note in rows:
+        share_s, norm_s, z_s = [*str(note).split("|"), "", "", ""][:3]
+        share, norm = float(share_s or 0), float(norm_s or 0)
+        if share < min_share:
+            continue
+        where = f"выручки среза «{region}»" if region else "выручки компании"
+        usual = "раньше этот код не встречался" if not z_s else f"обычно {_pct(norm, 2)} %"
+        out.append(
+            f"{SPIKE_PREFIX}: код причины {code} в {month} — {_rub(float(amount))} ₽, {_pct(share, 1)} % {where} "
+            f"({usual}) — выше нормы колебаний по истории, стоит проверить."
+        )
+    return out
+
+
 def _scale_notes(conn: sqlite3.Connection, where_sql: str, params: list[Any]) -> list[str]:
     """Поправки масштаба цены в самом срезе (I-02, D-34): человек видит, что число исправлено."""
     notes = []
@@ -726,6 +759,10 @@ def _gap_estimate(
         "month_total_with_data": round(float(rev_all), 2),
         "estimate_month_full": round(float(rev_all) + missing, 2),
     }
+
+
+def _pct(share: float, digits: int) -> str:
+    return f"{share * 100:.{digits}f}".replace(".", ",")
 
 
 def _rub(v: float) -> str:

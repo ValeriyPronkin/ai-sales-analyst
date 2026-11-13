@@ -42,6 +42,8 @@ from typing import Any
 from kp_analyst.config import REPO_ROOT
 from kp_analyst.detectors.dangling import code_hint, code_regions, suggest
 from kp_analyst.detectors.gaps import find_gaps
+from kp_analyst.detectors.returns_spike import ALL as ALL_SLICE
+from kp_analyst.detectors.returns_spike import find_spikes
 from kp_analyst.detectors.scale import detect_and_fix
 from kp_analyst.detectors.units import normalize_discounts, normalize_units
 from kp_analyst.etl.catalog import describe_sources
@@ -547,6 +549,38 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                 product.get("category_norm"),
                 client.get("channel_norm") if client else None,
             )
+        )
+
+    # Всплеск возвратов по коду причины (П-26, D-55): только находки; регион возврата — по его заказу
+    order_region: dict[str, str | None] = {}
+    rev: dict[tuple[str, str], float] = defaultdict(float)
+    for row in sales_rows:
+        order_region.setdefault(str(row[0]), row[16])
+        if row[14] and row[3]:
+            rev[(ALL_SLICE, str(row[3]))] += float(row[9] or 0.0)
+            if row[16]:
+                rev[(str(row[16]), str(row[3]))] += float(row[9] or 0.0)
+    for sp in find_spikes(
+        (
+            {
+                "month": (r["return_date"] or "")[:7] or None,
+                "code": str(r.get("reason_code") or "").strip() or "пусто",
+                "region": order_region.get(str(r.get("order_id"))),
+                "amount": r.get("amount"),
+            }
+            for r in returns.values()
+        ),
+        dict(rev),
+    ):
+        findings.add_many(
+            "returns_spike",
+            sp.count,
+            sp.amount,
+            field_name="returns.reason_code",
+            value=sp.code,
+            period=sp.month,
+            warehouse=sp.slice,
+            note=f"{sp.share:.6f}|{sp.norm:.6f}|{'' if sp.z is None else sp.z}",
         )
 
     # План (I-06): файлы плана рядом с выгрузкой; сумма в рублях, действующая версия ячейки — последняя

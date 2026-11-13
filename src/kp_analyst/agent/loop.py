@@ -52,6 +52,7 @@ from kp_analyst.metrics.query import (
     clean_db_path,
     query,
 )
+from kp_analyst.metrics.returns import RETURN_DIMS, ReturnsResult, returns_breakdown
 
 MAX_STEPS = 6
 DEADLINE_S = 120.0  # D-23: жёсткий потолок на вопрос
@@ -60,6 +61,7 @@ COMPARE_TOOL = "compare_revenue"
 PLAN_TOOL = "plan_fact"
 CLIENTS_TOOL = "count_clients"
 MANAGERS_TOOL = "list_managers"
+RETURNS_TOOL = "returns_breakdown"
 
 _DIM_LIST = list(DIMENSIONS)
 _FILTER_VALUE = {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
@@ -232,8 +234,36 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": RETURNS_TOOL,
+            "description": (
+                "Возвраты в разрезе за период: итог, доля к выручке среза, разбивка по региону, клиенту, менеджеру, "
+                "складу, каналу, категории, причине или месяцу — сумма, число, доля в возвратах, доля к выручке "
+                "группы и к её закупкам за 3 месяца; аномалии кодов причин по истории (anomalies). Для вопросов "
+                "«возвраты по …», «кто больше всех возвращает», «откуда возвраты»."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "by": {"type": "string", "enum": list(RETURN_DIMS), "description": "Разбивка. Пусто — итог."},
+                    "filters": {
+                        "type": "object",
+                        "description": "Срез: измерение → значение или список (reason — код причины).",
+                        "properties": {d: _FILTER_VALUE for d in RETURN_DIMS if d != "month"},
+                        "additionalProperties": False,
+                    },
+                    "month_from": {"type": "string", "description": "Первый месяц, ГГГГ-ММ, включительно."},
+                    "month_to": {"type": "string", "description": "Последний месяц, ГГГГ-ММ, включительно."},
+                    "limit": {"type": "integer", "description": "Сколько групп показать (до 50)."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
-TOOL_NAMES = {TOOL_NAME, COMPARE_TOOL, PLAN_TOOL, CLIENTS_TOOL, MANAGERS_TOOL}
+TOOL_NAMES = {TOOL_NAME, COMPARE_TOOL, PLAN_TOOL, CLIENTS_TOOL, MANAGERS_TOOL, RETURNS_TOOL}
 
 SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьютора. Отвечаешь руководителям филиалов по-русски, коротко и по делу.
 
@@ -250,7 +280,7 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…). Род менеджера не известен — \
 строй фразы без рода: «manager#M1 — увольнение 2026-05-29», «у manager#M1 выручка 0», а не «уволен/уволена».
 5. Считаешь только то, что дают инструменты: выручку, её сравнение по периодам и срезам, возвраты, выполнение \
-плана, клиентов, менеджеров. Если вопрос о \
+плана, клиентов, менеджеров, возвраты в разрезе. Если вопрос о \
 другом показателе — сверься со списком «Что есть в выгрузке» ниже. Нужные поля там есть, а инструмента нет — \
 скажи «этот показатель я пока не считаю», назови поля выгрузки, из которых он считается, и что можешь посчитать \
 сейчас. «В данных нет» говори, только когда нужного поля в выгрузке действительно нет, и назови, чего не хватает. \
@@ -287,7 +317,10 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 определением, остальные определения — по строке, и проблемы данных из caveats и mismatch (разнобой признака, \
 дубли по ИНН, расхождение признака с покупками). \
 16. «Сколько менеджеров», «кто работает» — list_managers: «сейчас» = working; уволенных назови отдельно с датой; \
-коды вне справочника (not_in_directory) — оговоркой, не в счёт работающих.
+коды вне справочника (not_in_directory) — оговоркой, не в счёт работающих. \
+17. Возвраты в разрезе (по регионам, клиентам, менеджерам, причинам, категориям) — returns_breakdown; anomalies \
+называй всегда, даже если не спрашивали. Если вопрос просит показатель, которого в выгрузке нет (например, \
+претензии), — скажи прямо, что он отдельно не учитывается, и посчитай то, что есть.
 
 Регионы в данных: {regions}. Данные покрывают месяцы {coverage}.
 
@@ -603,6 +636,7 @@ _BY_TEXT = {
     "region": "регионам",
     "warehouse": "складам",
     "category": "категориям",
+    "reason": "причинам",
     "channel": "каналам",
     "client": "клиентам",
     "manager": "менеджерам",
@@ -613,12 +647,14 @@ METRIC_TEXT = {
     "plan_fact": "выполнение плана",
     "clients": "число клиентов",
     "managers": "менеджеры",
+    "returns": "возвраты",
 }
 # Метрики, которые может вернуть инструмент, — и только они допустимы в контексте разговора (Б-1, D-52)
 CONTEXT_METRICS = frozenset(METRIC_TEXT)
 _FILTER_TEXT = {
     "warehouse": "склад",
     "category": "категория",
+    "reason": "причина",
     "channel": "канал",
     "client": "клиент",
     "manager": "менеджер",
@@ -647,6 +683,8 @@ def trace_line(passport: dict[str, Any]) -> str:
     total = passport.get("total")
     rub = f"{total:,.2f}".replace(",", " ").replace(".", ",") if isinstance(total, int | float) else "—"
     label = "в среднем за месяц" if passport.get("total_per_month") else ""
+    if passport.get("metric") == "returns":
+        return f"{what} → {rub} ₽"
     if passport.get("metric") == "managers":
         return f"{what} → работают по справочнику: {passport.get('total')}"
     if passport.get("metric") == "clients":
@@ -847,6 +885,22 @@ def run_plan_fact(arguments: str | dict[str, Any] | None) -> PlanFactResult:
         by=None if by == "total" else str(by),
         month_from=args.get("month_from") or None,
         month_to=args.get("month_to") or None,
+    )
+
+
+def run_returns(arguments: str | dict[str, Any] | None) -> ReturnsResult:
+    args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    if not isinstance(args, dict):
+        raise QueryError("аргументы инструмента — объект")
+    unknown = set(args) - {"by", "filters", "month_from", "month_to", "limit"}
+    if unknown:
+        raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
+    return returns_breakdown(
+        filters=args.get("filters") or None,
+        by=args.get("by") or None,
+        month_from=args.get("month_from") or None,
+        month_to=args.get("month_to") or None,
+        limit=int(args.get("limit") or 20),
     )
 
 
@@ -1120,7 +1174,24 @@ class Agent:
         if name not in TOOL_NAMES:
             return {"error": f"нет инструмента {name!r}; есть {', '.join(sorted(TOOL_NAMES))}"}
         try:
-            if name == MANAGERS_TOOL:
+            if name == RETURNS_TOOL:
+                rr = run_returns(fn.get("arguments"))
+                payload = {"tool": RETURNS_TOOL, **rr.payload()}
+                hp = (
+                    {**rr.passport, "outcome": rr.outcome}
+                    if rr.passport
+                    else {
+                        "metric": "returns",
+                        "outcome": rr.outcome,
+                        "filters": rr.filters,
+                        "by": [],
+                        "period": rr.period,
+                        "caveats": rr.caveats,
+                    }
+                )
+                passports.append(hp)
+                self._trace.append(trace_line(hp))
+            elif name == MANAGERS_TOOL:
                 mr = run_managers(fn.get("arguments"))
                 payload = {"tool": MANAGERS_TOOL, **mr.payload()}
                 hp = (
