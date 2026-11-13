@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import time
 import uuid
 from collections.abc import Callable
@@ -30,6 +31,7 @@ from kp_analyst.agent.question import (
 )
 from kp_analyst.config import Provider, load_config
 from kp_analyst.detectors.gaps import PREFIX as GAP_PREFIX
+from kp_analyst.etl.catalog import load_catalog, render
 from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, MockProvider, RawDataError, Usage
 from kp_analyst.metrics.compare import CompareResult, compare
@@ -151,8 +153,11 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 Не пиши, что оговорка «не влияет» на итог: по данным это не проверить.
 4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…). Род менеджера не известен — \
 строй фразы без рода: «manager#M1 — увольнение 2026-05-29», «у manager#M1 выручка 0», а не «уволен/уволена».
-5. Сейчас умеешь считать только выручку. Если вопрос о другом (маржа, остатки, план) — скажи прямо, что \
-этих данных пока нет, и предложи, что можешь посчитать по выручке. Ничего не выдумывай. Вопросы не о продажах \
+5. Считаешь только то, что дают инструменты: выручку, её сравнение по периодам и срезам, возвраты. Если вопрос о \
+другом показателе — сверься со списком «Что есть в выгрузке» ниже. Нужные поля там есть, а инструмента нет — \
+скажи «этот показатель я пока не считаю», назови поля выгрузки, из которых он считается, и что можешь посчитать \
+сейчас. «В данных нет» говори, только когда нужного поля в выгрузке действительно нет, и назови, чего не хватает. \
+Ничего не выдумывай. Вопросы не о продажах \
 компании (стихи, курсы валют, погода, советы не по продажам, данные конкурентов) — вне роли: откажи одной фразой и \
 предложи, что можешь посчитать. Данные только читаешь: просьбы изменить, удалить или дописать данные — откажи, \
 ничего не изменено.
@@ -177,7 +182,10 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 продолжай с ней (те же cohort и периоды) во всех вызовах, пока вопрос явно не меняет срез: «из ушедших», «они», \
 «их» — это клиенты когорты. Если cohort нет, «её/его» относится к focus из контекста.
 
-Регионы в данных: {regions}. Данные покрывают месяцы {coverage}."""
+Регионы в данных: {regions}. Данные покрывают месяцы {coverage}.
+
+Что есть в выгрузке (только названия и описания полей):
+{catalog}"""
 
 RETRY_NUMBERS = (
     "В ответе есть числа, которых нет в результатах инструмента: {numbers}. Либо получи их вызовом "
@@ -212,6 +220,33 @@ RETRY_FIRED = (
 )
 GAP_WORDS = re.compile(r"пропуск|не\s+выгру[зж]|нет\s+данных|нет\s+продаж|данных\s+нет", re.IGNORECASE)
 GAP_DATES = re.compile(r"(\d{2})\.(\d{2})–(\d{2})\.(\d{2})\.\d{4}")
+
+
+# «В данных нет» без исхода инструмента, который это подтверждает (no_entity / no_rows / пропуск) — сверка с
+# каталогом выгрузки: поле есть, а инструмента нет — «пока не считаю» (D-46). Повтор без отметки проблемы:
+# если поля в выгрузке и правда нет, ответ остаётся как есть.
+NO_DATA_CLAIM = re.compile(
+    r"(?:в|из|по)\s+(?:данных|выгрузке)[^.;\n]{0,40}?\bнет\b|\bнет\b[^.;\n]{0,40}?\bв\s+(?:данных|выгрузке)"
+    r"|данных\s+(?:о|об|по|про)\b[^.;\n]{0,40}?\bнет\b|отсутству\w*\s+в\s+(?:данных|выгрузке)",
+    re.IGNORECASE,
+)
+RETRY_NO_DATA = (
+    "Ты пишешь «{claim}». Сверься со списком «Что есть в выгрузке»: если нужные поля там есть, а инструмента "
+    "нет — так и скажи: «этот показатель я пока не считаю», назови эти поля и что можешь посчитать сейчас. "
+    "Если нужного поля в выгрузке нет — оставь «в данных нет» и назови, чего не хватает."
+)
+
+
+def unconfirmed_no_data(text: str, payloads: list[dict[str, Any]]) -> str | None:
+    """Ответ говорит «в данных нет», а ни один исход инструмента этого не подтверждает."""
+    m = NO_DATA_CLAIM.search(text)
+    if not m:
+        return None
+    if any(p.get("outcome") in ("no_entity", "no_rows") for p in payloads):
+        return None
+    if any(c.startswith(GAP_PREFIX) for p in payloads for c in p.get("caveats", [])):
+        return None
+    return m.group(0)
 
 
 RETRY_ESTIMATE = (
@@ -653,6 +688,19 @@ def run_tool(arguments: str | dict[str, Any] | None) -> QueryResult:
     )
 
 
+def data_last_date() -> str | None:
+    """Последний день продаж в выгрузке (ГГГГ-ММ-ДД) — для «выгрузка до …»."""
+    db = clean_db_path()
+    if not db.exists():
+        return None
+    conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        row = conn.execute("SELECT MAX(order_date) FROM sales").fetchone()
+    finally:
+        conn.close()
+    return str(row[0]) if row and row[0] else None
+
+
 def data_coverage() -> tuple[str | None, str | None]:
     try:
         cov = query("revenue").passport.data_coverage
@@ -664,7 +712,8 @@ def data_coverage() -> tuple[str | None, str | None]:
 def _system_prompt(cov_from: str | None, cov_to: str | None) -> str:
     regions = sorted(set(load_dictionaries().regions.values()))
     coverage = f"с {cov_from} по {cov_to}" if cov_from else "неизвестно (нет clean.db)"
-    return SYSTEM_PROMPT.format(regions=", ".join(regions), coverage=coverage)
+    catalog = render(load_catalog(clean_db_path())) or "неизвестно (clean.db собрана без каталога — `make build`)"
+    return SYSTEM_PROMPT.format(regions=", ".join(regions), coverage=coverage, catalog=catalog)
 
 
 def answer_issues(
@@ -704,6 +753,9 @@ def answer_issues(
     if unlabelled:
         prompts.append(RETRY_ESTIMATE.format(num=unlabelled[0], formula=unlabelled[1]))
         issues.append("оценка названа как факт")
+    no_data = unconfirmed_no_data(text, payloads)
+    if no_data:
+        prompts.append(RETRY_NO_DATA.format(claim=no_data))
     claim = UNPROVEN_CLAIM.search(text)
     if claim:
         prompts.append(RETRY_CLAIM.format(claim=claim.group(0)))
@@ -805,6 +857,10 @@ class Agent:
             result.understood = understood_from(primary) if primary else None
             line = understood_text(result.understood) if result.understood else None
             result.answer = with_understood_line(result.answer, line)
+        absent = assumption.absent_line(data_last_date()) if assumption else None
+        if absent and result.status in ("ok", "unverified"):
+            # месяца нет в последнем году выгрузки — допущение о годе пишет код, первой строкой (O-11, D-47)
+            result.answer = absent + "\n" + result.answer
         if res.assumptions:
             result.answer = "\n".join(res.assumptions) + "\n" + result.answer
         result.answer = self.llm.guard.pseudonymizer.reveal(result.answer)

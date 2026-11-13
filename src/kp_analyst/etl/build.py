@@ -43,6 +43,7 @@ from kp_analyst.detectors.dangling import code_hint, code_regions, suggest
 from kp_analyst.detectors.gaps import find_gaps
 from kp_analyst.detectors.scale import detect_and_fix
 from kp_analyst.detectors.units import normalize_discounts, normalize_units
+from kp_analyst.etl.catalog import describe_sources
 from kp_analyst.etl.normalize import Dictionaries, load_dictionaries, parse_date
 
 DEFAULT_SOURCE = REPO_ROOT / "task" / "data" / "sales.db"
@@ -574,6 +575,8 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
             "built_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
             "sources": json.dumps(meta_sources, ensure_ascii=False),
             "unknown_region_label": UNKNOWN_REGION,
+            # Что есть в выгрузке — схема и описания полей, без строк (D-46)
+            "catalog": json.dumps(describe_sources(sources), ensure_ascii=False),
         }
         db.executemany("INSERT INTO build_meta VALUES (?, ?)", meta.items())
         db.commit()

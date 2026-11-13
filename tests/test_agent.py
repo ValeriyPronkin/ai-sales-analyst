@@ -483,3 +483,41 @@ def test_understood_line_written_by_code_not_model(tmp_path: Path, clean_db: Pat
     r = agent.ask("Выручка Беты?")
     assert r.answer.splitlines()[0] == "Понял как: Бета, весь период данных, выручка"
     assert r.answer.count("Понял как") == 1
+
+
+# --- месяц без года, которого нет в последнем году выгрузки (O-11, D-47) --------------------------------
+
+
+def test_month_absent_in_latest_year() -> None:
+    from kp_analyst.agent.question import missing_years, month_without_year
+
+    a = month_without_year("Какая выручка в ноябре?", "2024-12", "2026-10")
+    assert a is not None and (a.chosen, a.others, a.absent) == ("2025-11", (), "2026-11")
+    assert a.absent_line("2026-10-31") == (
+        "Год не указан. Ноября 2026 в данных нет, выгрузка до 31.10.2026; ноябрь 2025 — считаю его."
+    )
+    assert missing_years("Выручка — 32,6 млн ₽.", a) == []  # выбранный год называет строка от кода
+    # месяц есть в последнем году — прежнее допущение D-31, без «нет в данных»
+    feb = month_without_year("выручка в феврале", "2025-01", "2026-10")
+    assert feb is not None and feb.absent is None and feb.absent_line("2026-10-31") is None
+    # несколько прошлых лет: отсутствие названо, прошлые годы — как в D-31
+    many = month_without_year("выручка в ноябре", "2023-01", "2026-10")
+    assert many is not None and many.absent == "2026-11" and missing_years("2025-11", many) == ["2024-11", "2023-11"]
+    # уточнение с годом из контекста — без строки
+    from kp_analyst.agent.question import month_from_context
+
+    ctx = month_from_context("А в ноябре?", "2025-10", "2024-12", "2026-10")
+    assert ctx is not None and ctx.absent_line("2026-10-31") is None
+
+
+def test_agent_says_month_absent_first(tmp_path: Path, clean_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import kp_analyst.agent.loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, "data_coverage", lambda: ("2024-12", "2025-02"))
+    monkeypatch.setattr(loop_mod, "data_last_date", lambda: "2025-02-28")
+    agent, mock = make_agent(tmp_path, clean_db, scripted(_q("2024-12"), text("Выручка Альфы за 2024-12: продаж нет.")))
+    r = agent.ask("Сколько Альфа наторговала в декабре?")
+    assert r.answer.splitlines()[0] == (
+        "Год не указан. Декабря 2025 в данных нет, выгрузка до 28.02.2025; декабрь 2024 — считаю его."
+    )
+    assert any(m["role"] == "system" and "2025-12" in m["content"] for m in mock.calls[0][1:])

@@ -38,6 +38,27 @@ MONTH_NAMES = [
     "ноябрь",
     "декабрь",
 ]
+GENITIVE = [
+    "",
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+]
+
+
+def _ru_date(iso: str) -> str:
+    return f"{iso[8:10]}.{iso[5:7]}.{iso[:4]}"
+
+
 _MONTH_RE = re.compile(r"(?<![а-яё])(" + "|".join(s for s, _ in MONTH_STEMS) + r")(?![а-яё])", re.IGNORECASE)
 # Год назван: 2025, 2026-02, «этого/прошлого года», «в текущем году»
 _YEAR_RE = re.compile(
@@ -52,12 +73,30 @@ class MonthAssumption:
     chosen: str  # ГГГГ-ММ — последний такой месяц в данных
     others: tuple[str, ...]  # другие годы с этим месяцем в данных, от новых к старым
     from_context: bool = False  # год взят из прошлого вопроса разговора
+    absent: str | None = None  # ГГГГ-ММ этого месяца в последнем году данных, если он позже конца выгрузки (O-11)
+
+    def absent_line(self, last_date: str | None) -> str | None:
+        """Первая строка ответа от кода: «Год не указан. Ноября 2026 в данных нет, выгрузка до 31.10.2026; …»."""
+        if not self.absent or self.from_context:
+            return None
+        until = f", выгрузка до {_ru_date(last_date)}" if last_date else ""
+        y, m = self.chosen.split("-")
+        return (
+            f"Год не указан. {GENITIVE[int(m)].capitalize()} {self.absent[:4]} в данных нет{until}; "
+            f"{self.name} {y} — считаю его."
+        )
 
     def hint(self) -> str:
         if self.from_context:
             return (
                 f"В вопросе месяц без года: {self.name}. Это уточнение к прошлому вопросу — бери год оттуда: "
                 f"{self.chosen}."
+            )
+        if self.absent and not self.others:
+            return (
+                f"В вопросе месяц без года: {self.name}. За {self.absent} данных нет — выгрузка кончается раньше; "
+                f"в данных он есть только как {self.chosen} — считай его. Строку о допущении («{self.absent} нет, "
+                f"считаю {self.chosen}») код добавит сам — не повторяй её, но в ответе назови период {self.chosen}."
             )
         if not self.others:
             return (
@@ -95,7 +134,10 @@ def month_without_year(question: str, coverage_from: str | None, coverage_to: st
     if not candidates:
         return None
     candidates.sort(reverse=True)
-    return MonthAssumption(MONTH_NAMES[num], candidates[0], tuple(candidates[1:]))
+    # Этот месяц в последнем году данных ещё не наступил в выгрузке — сказать, что его нет, а не молча взять прошлый
+    latest = f"{coverage_to[:4]}-{num:02d}"
+    absent = latest if latest > coverage_to else None
+    return MonthAssumption(MONTH_NAMES[num], candidates[0], tuple(candidates[1:]), absent=absent)
 
 
 def missing_years(answer: str, assumption: MonthAssumption) -> list[str]:
@@ -106,7 +148,9 @@ def missing_years(answer: str, assumption: MonthAssumption) -> list[str]:
     if assumption.from_context:
         return []
     missing = []
-    for ym in (assumption.chosen, *assumption.others):
+    # при отсутствующем месяце выбранный год называет строка от кода (absent_line)
+    required = assumption.others if assumption.absent else (assumption.chosen, *assumption.others)
+    for ym in required:
         if ym[:4] not in answer:
             missing.append(ym)
     return missing
