@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ИИ-аналитик продаж</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #1d2330; --muted: #677085; --line: #e2e5eb;
+    --accent: #2457d6; --accent-text: #ffffff; --warn-bg: #fff4dc; --warn: #8a5a00;
+    --bad-bg: #fde8e8; --bad: #a12828; --code: #f0f2f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171d; --card: #1c2028; --text: #e6e9ef; --muted: #9aa3b5; --line: #2c323d;
+      --accent: #5b8cff; --accent-text: #0d1117; --warn-bg: #3a2f17; --warn: #f2c66d;
+      --bad-bg: #3b1d1d; --bad: #ff9b9b; --code: #232833;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 16px 0; min-height: 100vh; display: flex;
+         flex-direction: column; }
+  #results { flex: 1; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 14px; margin-bottom: 20px; }
+  form { display: flex; gap: 8px; align-items: stretch; }
+  textarea { flex: 1; min-height: 52px; resize: vertical; padding: 12px 14px; font: inherit; color: var(--text);
+             background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+  textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  button { padding: 0 22px; font: inherit; font-weight: 600; color: var(--accent-text); background: var(--accent);
+           border: 0; border-radius: 10px; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: wait; }
+  .composer { position: sticky; bottom: 0; background: var(--bg); padding: 12px 0 16px;
+              border-top: 1px solid var(--line); }
+  .examples { margin: 0 0 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .convo { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px;
+           color: var(--muted); font-size: 13px; }
+  .convo button { padding: 4px 10px; font-size: 13px; font-weight: 400; color: var(--muted); background: transparent;
+                  border: 1px solid var(--line); border-radius: 8px; }
+  .answer p.understood { color: var(--muted); font-size: 14px; border-left: 3px solid var(--accent);
+                         padding-left: 8px; }
+  .examples button { padding: 4px 10px; font-size: 13px; font-weight: 400; color: var(--muted);
+                     background: transparent; border: 1px solid var(--line); border-radius: 999px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px;
+          margin-bottom: 16px; }
+  .q { font-weight: 600; margin-bottom: 10px; }
+  .answer p { margin: 0 0 10px; }
+  .answer ul { margin: 0 0 10px; padding-left: 22px; }
+  .answer table { border-collapse: collapse; margin: 0 0 10px; font-size: 15px; display: block; overflow-x: auto; }
+  .answer th, .answer td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; }
+  .answer td.num, .answer th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .unv { background: var(--warn-bg); color: var(--warn); border-radius: 4px; padding: 0 4px; font-size: 13px; }
+  .badge { display: inline-block; font-size: 13px; padding: 2px 8px; border-radius: 6px; margin-bottom: 10px; }
+  .badge.warn { background: var(--warn-bg); color: var(--warn); }
+  .badge.bad { background: var(--bad-bg); color: var(--bad); }
+  .meta { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  details { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+  summary { cursor: pointer; font-weight: 600; font-size: 15px; }
+  .pp { margin: 10px 0 4px; font-size: 14px; }
+  .pp dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; }
+  .pp dt { color: var(--muted); }
+  .pp dd { margin: 0; overflow-wrap: anywhere; }
+  .pp ul { margin: 0; padding-left: 18px; }
+  pre { background: var(--code); padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12.5px;
+        white-space: pre-wrap; }
+  .wait { color: var(--muted); }
+  @media (max-width: 560px) { form { flex-direction: column; } button[type=submit] { padding: 12px; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>ИИ-аналитик продаж</h1>
+  <div class="sub" id="health">Проверяю сервис…</div>
+
+  <div id="results"></div>
+
+  <div class="composer">
+    <div class="examples" id="examples">
+      <button type="button">Какая выручка в Казани за март 2025?</button>
+      <button type="button">Топ-5 клиентов Самары за 2026-03</button>
+      <button type="button">Выручка по регионам за сентябрь 2026</button>
+    </div>
+    <form id="ask">
+      <textarea id="question" placeholder="Например: сколько Самара наторговала в марте? Потом: «А по Казани?»" required></textarea>
+      <button type="submit" id="send">Спросить</button>
+    </form>
+    <div class="convo"><span id="ctx">Новый разговор</span><button type="button" id="reset">Новый разговор</button></div>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const rub = (x) => Number(x).toLocaleString("ru-RU", {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " ₽";
+
+// Небольшой markdown: абзацы, списки, таблицы, **жирный**. HTML из ответа экранируется.
+function inline(s) {
+  return esc(s)
+    .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
+    .replace(/\[не подтверждено\]/g, '<span class="unv">не подтверждено</span>');
+}
+function renderAnswer(text) {
+  const out = [];
+  const lines = String(text).split("\n");
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i].trim();
+    if (line.startsWith("|")) {
+      const rows = [];
+      while (i < lines.length && lines[i].trim().startsWith("|")) rows.push(lines[i++].trim());
+      const cells = (r) => r.replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+      const body = rows.filter((r) => !/^\|[\s:|-]+\|?$/.test(r)).map(cells);
+      const isNum = (c) => /^[-−+]?[\d\s .,]+%?$/.test(c);
+      const head = body.shift() || [];
+      out.push("<table><tr>" + head.map((c) => `<th>${inline(c)}</th>`).join("") + "</tr>" +
+        body.map((r) => "<tr>" + r.map((c) => `<td class="${isNum(c) ? "num" : ""}">${inline(c)}</td>`).join("") + "</tr>").join("") +
+        "</table>");
+    } else if (/^[-*•]\s/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^[-*•]\s/.test(lines[i].trim())) items.push(lines[i++].trim().slice(2));
+      out.push("<ul>" + items.map((x) => `<li>${inline(x)}</li>`).join("") + "</ul>");
+    } else if (line) {
+      const para = [];
+      while (i < lines.length && lines[i].trim() && !/^(\||[-*•]\s)/.test(lines[i].trim())) para.push(lines[i++].trim());
+      const cls = /^понял как:/i.test(para[0]) ? ' class="understood"' : "";
+      out.push(`<p${cls}>${para.map(inline).join("<br>")}</p>`);
+    } else i++;
+  }
+  return out.join("");
+}
+
+const STATUS = {
+  unverified: ["warn", "Часть ответа не подтверждена"],
+  no_answer: ["warn", "Не досчитано: не уложились в лимит времени или шагов"],
+  budget: ["bad", "Лимит расходов на модель"],
+  error: ["bad", "Ошибка"],
+  clarify: ["warn", "Нужно уточнение"],
+};
+
+function filtersText(f) {
+  const parts = Object.entries(f || {}).map(([k, v]) => `${k} = ${v.join(", ")}`);
+  return parts.length ? parts.join("; ") : "нет";
+}
+function periodText(p) {
+  if (!p || (!p.month_from && !p.month_to)) return "весь период данных";
+  return p.month_from === p.month_to ? p.month_from : `${p.month_from || "…"} — ${p.month_to || "…"}`;
+}
+function returnsText(r) {
+  if (!r || r.amount === undefined) return "нет данных";
+  if (r.amount === null) return esc(r.note || "не считаются");
+  return `${rub(r.amount)} (${Number(r.count).toLocaleString("ru-RU")} шт., ${esc(r.basis)}) — ${esc(r.note)}`;
+}
+function renderPassport(p, n) {
+  const caveats = (p.caveats || []).length ? "<ul>" + p.caveats.map((c) => `<li>${esc(c)}</li>`).join("") + "</ul>" : "нет";
+  const exports = (p.source?.exports || []).map((e) => `${esc(e.file)} (sha256 ${esc(e.sha256)}…)`).join(", ");
+  const outcome = {ok: "", no_rows: " — строк нет", no_entity: " — значение не найдено в данных"}[p.outcome] ?? "";
+  return `<div class="pp"><dl>
+    <dt>Число ${n}</dt><dd><b>${rub(p.total)}</b>${esc(outcome)}</dd>
+    <dt>Формула</dt><dd>${esc(p.formula)}</dd>
+    <dt>Фильтры</dt><dd>${esc(filtersText(p.filters))}</dd>
+    <dt>Период</dt><dd>${esc(periodText(p.period))}; в данных ${esc(periodText(p.data_coverage))}</dd>
+    <dt>Строк</dt><dd>${Number(p.lines).toLocaleString("ru-RU")}${p.groups > 1 ? `, групп ${p.groups}` : ""}</dd>
+    <dt>Возвраты</dt><dd>${returnsText(p.returns)}</dd>
+    <dt>Оговорки</dt><dd>${caveats}</dd>
+    <dt>Источник</dt><dd>${esc(p.source?.db)}, собрана ${esc(p.source?.built_at)}; выгрузка: ${exports}</dd>
+    <dt>SQL</dt><dd><pre>${esc(p.sql)}\n-- параметры: ${esc(JSON.stringify(p.params))}</pre></dd>
+  </dl></div>`;
+}
+
+function renderResult(card, question, r) {
+  const [cls, text] = STATUS[r.status] || [];
+  const why = (r.issues || []).length ? ": " + r.issues.join("; ") : "";
+  const badge = cls ? `<div class="badge ${cls}">${esc(text + why)}</div>` : "";
+  const pass = (r.passports || []).length
+    ? `<details><summary>Считал так (${r.passports.length})</summary>${r.passports.map((p, i) => renderPassport(p, i + 1)).join("")}</details>`
+    : "";
+  const trace = (r.trace || []).length
+    ? `<details><summary>Шаги (${r.trace.length})</summary><ol>${r.trace.map((t) => `<li>${esc(t)}</li>`).join("")}</ol></details>`
+    : "";
+  const cost = Number(r.cost_rub).toLocaleString("ru-RU", {maximumFractionDigits: 4});
+  card.innerHTML = `<div class="q">${esc(question)}</div>${badge}<div class="answer">${renderAnswer(r.answer)}</div>
+    <div class="meta">${esc(r.model)} · ${Number(r.seconds).toLocaleString("ru-RU")} с · ${cost} ₽ · шагов: ${r.steps}</div>${trace}${pass}`;
+}
+
+// Контекст разговора — как понят прошлый вопрос (understood). В модель уходит только он, не переписка (D-32).
+let context = null;
+function showContext() {
+  $("ctx").textContent = context ? "Уточнения относятся к прошлому вопросу" : "Новый разговор";
+  $("examples").style.display = $("results").children.length ? "none" : "";
+}
+
+async function ask(question) {
+  const card = document.createElement("div");
+  card.className = "card";
+  $("results").append(card);
+  showContext();
+  card.scrollIntoView({behavior: "smooth", block: "start"});
+  const started = Date.now();
+  const tick = () => { card.innerHTML = `<div class="q">${esc(question)}</div><div class="wait">Считаю… ${Math.round((Date.now() - started) / 1000)} с</div>`; };
+  tick();
+  const timer = setInterval(tick, 1000);
+  $("send").disabled = true;
+  try {
+    const resp = await fetch("/ask", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({question, context})});
+    const data = await resp.json();
+    clearInterval(timer);
+    if (!resp.ok) {
+      const msg = typeof data.detail === "string" ? data.detail : `ошибка ${resp.status}`;
+      card.innerHTML = `<div class="q">${esc(question)}</div><div class="badge bad">${esc(msg)}</div>`;
+    } else {
+      renderResult(card, question, data);
+      if (data.understood) context = data.understood;  // ответ без расчёта (отказ, переспрос) контекст не меняет
+      showContext();
+    }
+  } catch (e) {
+    clearInterval(timer);
+    card.innerHTML = `<div class="q">${esc(question)}</div><div class="badge bad">Сервис не ответил: ${esc(e.message)}</div>`;
+  } finally {
+    $("send").disabled = false;
+  }
+}
+
+$("ask").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const q = $("question").value.trim();
+  if (q && !$("send").disabled) { $("question").value = ""; ask(q); }
+});
+$("question").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) $("ask").requestSubmit();
+});
+$("reset").addEventListener("click", () => {
+  context = null;
+  $("results").innerHTML = "";
+  showContext();
+  $("question").focus();
+});
+$("examples").addEventListener("click", (e) => {
+  if (e.target.tagName === "BUTTON") { $("question").value = e.target.textContent; $("question").focus(); }
+});
+
+// /?q=вопрос — задать сразу (ссылка на вопрос, запись демо)
+const preset = new URLSearchParams(location.search).get("q");
+if (preset) ask(preset);
+
+fetch("/health").then((r) => r.json()).then((h) => {
+  const data = h.data_ready ? "данные загружены" : "данных нет — выполните make build";
+  const key = h.provider !== "mock" && !h.llm_key_present ? " · нет ключа модели в .env" : "";
+  $("health").textContent = `Модель: ${h.model} · ${data}${key} · только чтение данных`;
+}).catch(() => { $("health").textContent = "Сервис не отвечает"; });
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-.PHONY: install run build eval check lint types test stubs third-party secrets hooks smoke
+.PHONY: setup install run build eval check lint types test stubs third-party secrets hooks smoke
 
 PORT ?= 8000
 
@@ -13,9 +13,10 @@ run: install
 build: install
 	uv run python -m kp_analyst.etl.build
 
-## STUB: eval-runner — раннер eval появится в S5
-eval:
-	@echo "make eval: раннер ещё не реализован (S5)" >&2; exit 1
+## Прогон кейсов eval/cases.toml через агента (провайдер — как у сервиса: KP_PROVIDER из .env или default_provider).
+## Отчёт — build/eval/latest.json. Один кейс: make eval ONLY=O-01
+eval: install
+	uv run $(if $(wildcard .env),--env-file .env,) python -m kp_analyst.evaluation $(if $(ONLY),--only $(ONLY),)
 
 ## Всё, что проверяет CI, кроме смоука в Docker
 check: lint types test stubs third-party secrets
@@ -39,9 +40,13 @@ third-party:
 secrets:
 	gitleaks git --no-banner --redact
 
-## Pre-commit хук: gitleaks по индексу перед каждым коммитом
+## Первый запуск после клона: зависимости и git-хуки из .githooks
+## (pre-commit — gitleaks, pre-push — запрет push в main)
+setup: install hooks
+
 hooks:
-	sh scripts/install_hooks.sh
+	git config core.hooksPath .githooks
+	@echo "git-хуки включены: .githooks (pre-commit, pre-push)"
 
 ## Смоук из чистого окружения: сборка образа и /health
 smoke:

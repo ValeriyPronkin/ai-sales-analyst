@@ -25,6 +25,7 @@ _NUM = re.compile(
     r"(?:\s*(?P<suf>%|процент\w*|млрд\w*|миллиард\w*|млн\w*|миллион\w*|тыс\w*))?",
     re.IGNORECASE,
 )
+_RANGE_GAP = re.compile(r"\s*(?:→|->|–|—|-|до)\s*")
 _MULT = {"млрд": 1e9, "миллиард": 1e9, "млн": 1e6, "миллион": 1e6, "тыс": 1e3}
 SMALL_INT = 10
 YEARS = range(1900, 2101)
@@ -57,10 +58,17 @@ def extract_numbers(text: str, *, skip_trivial: bool = True) -> list[Number]:
     """Числа в тексте. skip_trivial — пропускать годы и мелкие целые (для ответа; для источников — нет)."""
     scrubbed = _blank(_blank(text, _DATE), _CODE)
     out: list[Number] = []
-    for m in _NUM.finditer(scrubbed):
+    matches = list(_NUM.finditer(scrubbed))
+    for i, m in enumerate(matches):
         int_raw, frac, suf = m.group("int"), m.group("frac"), m.group("suf")
         digits = re.sub(rf"{_SP}|,", "", int_raw)
         mult = _mult(suf)
+        # «1,17 → 0,79 млн», «1,17–0,79 млн»: число без единицы перед стрелкой или тире берёт единицу следующего
+        # (так пишут по-русски; 08_recheck, D-65)
+        if not suf and i + 1 < len(matches) and _RANGE_GAP.fullmatch(scrubbed[m.end() : matches[i + 1].start()]):
+            nxt = matches[i + 1].group("suf")
+            if nxt and _mult(nxt) > 1:
+                suf, mult = nxt, _mult(nxt)
         is_pct = bool(suf) and mult == 1.0
         if skip_trivial and not frac and not suf:
             n = int(digits)

@@ -168,3 +168,19 @@ def test_missing_sales_table_is_rejected(tmp_path: Path) -> None:
     sqlite3.connect(bad).execute("CREATE TABLE x (a)").connection.close()
     with pytest.raises(ValueError, match="sales_lines"):
         build([bad], tmp_path / "clean.db", DICTS)
+
+
+def test_answer_thresholds_read_from_config(tmp_path: Path) -> None:
+    """П-9 и П-21: порог оговорок и окно оттока — из конфига, не умолчания в коде (13.11: не читались)."""
+    from kp_analyst.etl.normalize import DEFAULT_DICTIONARIES, load_dictionaries
+
+    text = DEFAULT_DICTIONARIES.read_text(encoding="utf-8")
+    cfg = tmp_path / "d.toml"
+    cfg.write_text(
+        text.replace("caveat_min_share = 0.01", "caveat_min_share = 0.05").replace(
+            "churn_window_months = 3", "churn_window_months = 6"
+        ),
+        encoding="utf-8",
+    )
+    d = load_dictionaries(cfg)
+    assert (d.caveat_min_share, d.churn_window_months) == (0.05, 6)

@@ -109,7 +109,8 @@ def test_masking_keeps_numbers_and_dates() -> None:
 
 def test_reveal_restores_names_for_ui(clean_db: Path) -> None:
     p = Pseudonymizer.from_clean_db(clean_db)
-    assert p.reveal("Лидер — client#1, менеджер manager#M7") == f"Лидер — {CLIENT_NAME}, менеджер {MANAGER_FIO}"
+    # менеджер — «Фамилия И.О.»: без склонения, вставляется в любую фразу (П-5, D-57)
+    assert p.reveal("Лидер — client#1, менеджер manager#M7") == f"Лидер — {CLIENT_NAME}, менеджер Тестов П.С."
 
 
 # --- 3. Лимит расходов: проверка до вызова -------------------------------------------------------

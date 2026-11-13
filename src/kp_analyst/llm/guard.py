@@ -58,11 +58,25 @@ def mask_pii(text: str) -> str:
     return text
 
 
+def short_fio(fio: str) -> str:
+    """«Выдумкина Ирина Петровна» → «Выдумкина И.П.»: форма без склонения, её можно вставить в любую фразу (П-5)."""
+    parts = fio.split()
+    if len(parts) < 2:
+        return fio
+    return parts[0] + " " + "".join(p[0] + "." for p in parts[1:3])
+
+
 @dataclass
 class Pseudonymizer:
-    """Имя → псевдоним и обратно. Строится по clean.db; без базы — пустой (маскирование всё равно работает)."""
+    """Имя → псевдоним (в LLM) и псевдоним → подпись для человека (после LLM, П-1…П-5, D-57).
+
+    Тёзки (одинаковое ФИО у разных кодов) в LLM не подставляются по имени — их нельзя различить; в подписи для
+    человека у них код и город. Подписи собирает код по справочнику, а не модель.
+    """
 
     forward: dict[str, str] = field(default_factory=dict)
+    labels: dict[str, str] = field(default_factory=dict)  # псевдоним → подпись человеку
+    manager_region: dict[str, str] = field(default_factory=dict)  # manager#КОД → регион по справочнику
 
     @classmethod
     def from_clean_db(cls, db: Path) -> Pseudonymizer:
@@ -71,13 +85,28 @@ class Pseudonymizer:
         conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
         try:
             forward: dict[str, str] = {}
+            labels: dict[str, str] = {}
             for cid, name in conn.execute("SELECT client_id, client_name FROM clients WHERE client_name <> ''"):
                 forward[str(name).strip()] = f"{CLIENT_PREFIX}{cid}"
-            for code, fio in conn.execute("SELECT manager_code, fio FROM managers WHERE fio <> ''"):
-                forward[str(fio).strip()] = f"{MANAGER_PREFIX}{code}"
+                labels[f"{CLIENT_PREFIX}{cid}"] = str(name).strip()
+            managers = conn.execute(
+                "SELECT manager_code, fio, COALESCE(region, region_raw, '') FROM managers WHERE fio <> ''"
+            ).fetchall()
         finally:
             conn.close()
-        return cls({k: v for k, v in forward.items() if len(k) >= 4})
+        count: dict[str, int] = {}
+        for _c, fio, _r in managers:
+            count[str(fio).strip()] = count.get(str(fio).strip(), 0) + 1
+        regions: dict[str, str] = {}
+        for code, fio, region in managers:
+            name, key = str(fio).strip(), f"{MANAGER_PREFIX}{code}"
+            regions[key] = str(region)
+            if count[name] == 1:
+                forward[name] = key
+                labels[key] = short_fio(name)
+            else:  # тёзки: всегда с кодом и городом (П-1)
+                labels[key] = f"{short_fio(name)} ({code}, {region})"
+        return cls({k: v for k, v in forward.items() if len(k) >= 4}, labels, regions)
 
     def hide(self, text: str) -> str:
         for name in sorted(self.forward, key=len, reverse=True):
@@ -85,12 +114,26 @@ class Pseudonymizer:
                 text = text.replace(name, self.forward[name])
         return text
 
-    def reveal(self, text: str) -> str:
-        """Обратная подстановка — только для показа человеку, после LLM."""
-        back = {v: k for k, v in self.forward.items()}
+    def label(self, pseudonym: str, region: str | None = None) -> str:
+        """Подпись для человека. region — город среза: менеджер другого города — с пометкой города (П-4)."""
+        if pseudonym in self.labels:
+            text = self.labels[pseudonym]
+            home = self.manager_region.get(pseudonym)
+            if region and home and home != region and "(" not in text:
+                text += f" ({home})"
+            return text
+        if pseudonym.startswith(MANAGER_PREFIX):
+            code = pseudonym.removeprefix(MANAGER_PREFIX)
+            return "без менеджера" if code in ("?", "") else f"{code} (нет в справочнике менеджеров)"
+        if pseudonym.startswith(CLIENT_PREFIX):
+            return f"клиент {pseudonym.removeprefix(CLIENT_PREFIX)} (нет в CRM)"
+        return pseudonym
+
+    def reveal(self, text: str, region: str | None = None) -> str:
+        """Обратная подстановка — только для показа человеку, после LLM. Псевдонимов в тексте не остаётся (П-2)."""
         return re.sub(
-            rf"(?:{re.escape(CLIENT_PREFIX)}|{re.escape(MANAGER_PREFIX)})[\w-]+",
-            lambda m: back.get(m.group(0), m.group(0)),
+            rf"(?:{re.escape(CLIENT_PREFIX)}|{re.escape(MANAGER_PREFIX)})(?:[\w-]+|\?)",
+            lambda m: self.label(m.group(0), region),
             text,
         )
 
