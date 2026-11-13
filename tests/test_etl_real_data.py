@@ -183,3 +183,26 @@ def test_units_and_discount_fractions_on_real_export(tmp_path: Path) -> None:
     conn.close()
     assert found == [("discount_fraction", "W03", "2026-07-01", 3664), ("unit_converted", "СК3", "2025-11-01", 728)]
     assert left == (0,) and drift == (0,)
+
+
+def test_dangling_codes_on_real_export(tmp_path: Path) -> None:
+    """I-05: код M24 есть в продажах и CRM (62 клиента, НН), но не в справочнике; пустой код — ~2,1 тыс. строк
+    выручки 2026 года (eval п.13). Новых написаний городов на выгрузке нет. Детектор кодов не знает (D-11)."""
+    from kp_analyst.etl.dq_report import report
+
+    out = tmp_path / "clean.db"
+    build([DEFAULT_SOURCE], out, load_dictionaries())
+    items = {(i.cls, i.field, i.value): i for i in report(out)}
+    assert {k for k in items if k[0] == "unknown_code"} == {
+        ("unknown_code", "manager_code", "M24"),
+        ("unknown_code", "clients.manager_code", "M24"),
+    }
+    assert items[("unknown_code", "clients.manager_code", "M24")].rows == 62
+    assert items[("unknown_code", "manager_code", "M24")].hint.endswith("Нижний Новгород")
+    assert not any(k[0] == "unknown_value" for k in items)
+    conn = sqlite3.connect(out)
+    (empty_2026,) = conn.execute(
+        "SELECT SUM(rows) FROM dq_findings WHERE class = 'empty_code' AND period LIKE '2026-%'"
+    ).fetchone()
+    conn.close()
+    assert 2000 <= empty_2026 <= 2200
