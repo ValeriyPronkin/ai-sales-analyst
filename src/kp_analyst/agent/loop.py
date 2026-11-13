@@ -984,6 +984,8 @@ def _primary(
 
 
 _INLINE_UNDERSTOOD = re.compile(r"\s*Понял как:[^\n]*", re.IGNORECASE)
+# «Понял как: …» и в той же строке после конца предложения — уже ответ (с заглавной буквы или числа)
+_UNDERSTOOD_THEN_ANSWER = re.compile(r"Понял как:[^\n]*?[.!]\s+(?=[А-ЯЁA-Z0-9])", re.IGNORECASE)
 
 
 def with_understood_line(answer: str, line: str | None) -> str:
@@ -991,8 +993,16 @@ def with_understood_line(answer: str, line: str | None) -> str:
     lines = answer.splitlines()
     if line:
         # строку «Понял как» пишет код; модельная — и в начале строки, и посреди неё (П-18) — убирается
-        lines = [_INLINE_UNDERSTOOD.sub("", x).rstrip() for x in lines if not x.strip().lower().startswith("понял как")]
-        return line + "\n\n" + "\n".join(lines).strip()
+        # если модель продолжила ту же строку ответом («Понял как: …, март 2026. 8,43 млн ₽.»), ответ остаётся (I-20)
+        kept = []
+        for x in lines:
+            if x.strip().lower().startswith("понял как"):
+                rest = _UNDERSTOOD_THEN_ANSWER.match(x.strip())
+                if not rest:
+                    continue
+                x = x.strip()[rest.end() :]
+            kept.append(_INLINE_UNDERSTOOD.sub("", x).rstrip())
+        return line + "\n\n" + "\n".join(kept).strip()
     if lines and lines[0].strip().lower().startswith("понял как"):
         return answer
     return "Понял как: без расчёта по данным.\n\n" + answer
@@ -1027,8 +1037,25 @@ def months_to_period(filters: dict[str, Any], args: dict[str, Any]) -> None:
         filters["month"] = months
 
 
-def run_compare(arguments: str | dict[str, Any] | None) -> CompareResult:
+def tool_args(arguments: str | dict[str, Any] | None) -> Any:
+    """Аргументы вызова инструмента. Пустые значения фильтров («склад: ''») отбрасываются: фильтр без значения
+    ничего не выбирает, а не «ничего не найдено» (так заполняют необязательные поля младшие модели, I-20)."""
     args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    flt = args.get("filters") if isinstance(args, dict) else None
+    if isinstance(flt, dict):
+        clean: dict[str, Any] = {}
+        for dim, v in flt.items():
+            if isinstance(v, list):
+                v = [x for x in v if x is not None and str(x).strip()]
+            if v is None or v == [] or (isinstance(v, str) and not v.strip()):
+                continue
+            clean[dim] = v
+        args["filters"] = clean
+    return args
+
+
+def run_compare(arguments: str | dict[str, Any] | None) -> CompareResult:
+    args = tool_args(arguments)
     if not isinstance(args, dict):
         raise QueryError("аргументы инструмента — объект")
     unknown = set(args) - {"by", "a_from", "a_to", "b_from", "b_to", "filters", "limit", "cohort"}
@@ -1099,7 +1126,7 @@ def compare_payload(r: CompareResult) -> dict[str, Any]:
 
 
 def run_plan_fact(arguments: str | dict[str, Any] | None) -> PlanFactResult:
-    args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    args = tool_args(arguments)
     if not isinstance(args, dict):
         raise QueryError("аргументы инструмента — объект")
     unknown = set(args) - {"by", "filters", "month_from", "month_to"}
@@ -1115,7 +1142,7 @@ def run_plan_fact(arguments: str | dict[str, Any] | None) -> PlanFactResult:
 
 
 def run_tonnage(arguments: str | dict[str, Any] | None) -> TonnageResult:
-    args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    args = tool_args(arguments)
     if not isinstance(args, dict):
         raise QueryError("аргументы инструмента — объект")
     unknown = set(args) - {"by", "filters", "month_from", "month_to"}
@@ -1130,7 +1157,7 @@ def run_tonnage(arguments: str | dict[str, Any] | None) -> TonnageResult:
 
 
 def run_returns(arguments: str | dict[str, Any] | None) -> ReturnsResult:
-    args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    args = tool_args(arguments)
     if not isinstance(args, dict):
         raise QueryError("аргументы инструмента — объект")
     unknown = set(args) - {"by", "filters", "month_from", "month_to", "limit"}
@@ -1146,7 +1173,7 @@ def run_returns(arguments: str | dict[str, Any] | None) -> ReturnsResult:
 
 
 def run_managers(arguments: str | dict[str, Any] | None) -> ManagersResult:
-    args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    args = tool_args(arguments)
     if not isinstance(args, dict):
         raise QueryError("аргументы инструмента — объект")
     unknown = set(args) - {"filters"}
@@ -1156,7 +1183,7 @@ def run_managers(arguments: str | dict[str, Any] | None) -> ManagersResult:
 
 
 def run_clients(arguments: str | dict[str, Any] | None) -> ClientsResult:
-    args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    args = tool_args(arguments)
     if not isinstance(args, dict):
         raise QueryError("аргументы инструмента — объект")
     unknown = set(args) - {"filters", "windows"}
@@ -1179,7 +1206,7 @@ def plan_passport_empty(pf: PlanFactResult) -> dict[str, Any]:
 
 
 def run_tool(arguments: str | dict[str, Any] | None) -> QueryResult:
-    args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    args = tool_args(arguments)
     if not isinstance(args, dict):
         raise QueryError("аргументы инструмента — объект")
     unknown = set(args) - {"filters", "by", "month_from", "month_to", "limit", "cohort"}

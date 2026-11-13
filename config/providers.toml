@@ -68,6 +68,28 @@ source = "https://developers.sber.ru/docs/ru/gigachat/tariffs/legal-tariffs"
 "GigaChat-2" = 0.065
 "GigaChat-2-Max" = 0.65
 
+# Та же учётная запись GigaChat, младшая модель: укладывается в лимит 5 ₽ на вопрос (I-20, D-66).
+# GigaChat-2-Pro по 0,5 ₽/1000 токенов оценивается в ~5,8 ₽ за один шаг агента — выше лимита.
+[providers.gigachat_lite]
+kind = "gigachat"
+base_url = "https://gigachat.devices.sberbank.ru/api/v1"
+auth_url = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+scope = "GIGACHAT_API_PERS"
+model = "GigaChat-2"
+api_key_env = "GIGACHAT_CREDENTIALS"
+ca_bundle = "~/.certs/russian_trusted_root_ca.pem"
+json_schema_mode = "system_prompt"
+
+[providers.gigachat_lite.price]
+currency = "RUB"
+unit_tokens = 1_000
+input_cache_hit = 0.065
+input_cache_miss = 0.065
+output = 0.065
+offpeak_factor = 1.0
+as_of = "2026-10-07"
+source = "https://developers.sber.ru/docs/ru/gigachat/tariffs/legal-tariffs"
+
 [providers.mock]
 kind = "mock"
 model = "mock"

@@ -1,7 +1,8 @@
 """Обёртка LLM: guard → оценка цены → лимит до вызова → провайдер → учёт факта → журнал.
 
 Журнал (JSONL) пишет шаги, токены, рубли и секунды, но не тексты промптов: только хэш и длину.
-Провайдеры: mock (CI, тесты), OpenAI-совместимый (DeepSeek). GigaChat — I-20.
+Провайдеры: mock (CI, тесты), OpenAI-совместимый (DeepSeek), GigaChat (I-20). Какой — настройкой
+(`KP_PROVIDER` или `default_provider` в `config/providers.toml`), код агента от провайдера не зависит.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import hashlib
 import json
 import os
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -100,13 +102,169 @@ class OpenAICompatibleProvider:
         )
 
 
+def _gc_schema(node: Any) -> Any:
+    """JSON-схема инструмента → подмножество, которое принимает GigaChat: без anyOf/oneOf (берём вариант-массив)."""
+    if isinstance(node, list):
+        return [_gc_schema(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    for key in ("anyOf", "oneOf"):
+        if key in node:
+            variants = node[key]
+            pick = next((v for v in variants if v.get("type") == "array"), variants[0])
+            rest = {k: v for k, v in node.items() if k != key}
+            return _gc_schema({**pick, **rest})
+    return {k: _gc_schema(v) for k, v in node.items()}
+
+
+def to_gigachat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Сообщения и инструменты в формате OpenAI → тело запроса GigaChat (functions, роль function).
+
+    GigaChat принимает системное сообщение только первым — подсказки, которые агент добавляет по ходу
+    (контекст, допущения), дописываются к нему. Вызов инструмента — `function_call` у ответа ассистента,
+    результат — роль `function` с именем функции; аргументы — объект, а не строка.
+    """
+    system = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
+    out: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(system)}] if system else []
+    names: dict[str, str] = {}
+    for m in messages:
+        role = m.get("role")
+        if role == "system":
+            continue
+        if role == "assistant" and m.get("tool_calls"):
+            for call in m["tool_calls"]:
+                fn = call.get("function") or {}
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                names[str(call.get("id", ""))] = str(fn.get("name", ""))
+                out.append(
+                    {
+                        "role": "assistant",
+                        "content": m.get("content") or "",
+                        "function_call": {"name": fn.get("name"), "arguments": args or {}},
+                    }
+                )
+            continue
+        if role == "tool":
+            out.append(
+                {
+                    "role": "function",
+                    "name": names.get(str(m.get("tool_call_id", "")), ""),
+                    "content": m.get("content") or "{}",
+                }
+            )
+            continue
+        out.append({"role": role, "content": m.get("content") or ""})
+    body: dict[str, Any] = {"messages": out}
+    if tools:
+        body["functions"] = [_gc_schema(t.get("function", t)) for t in tools]
+        body["function_call"] = "auto"
+    return body
+
+
+class GigaChatProvider:
+    """GigaChat (D-14): токен по OAuth (ключ авторизации из окружения), TLS с сертификатом Минцифры из конфига.
+
+    Токен живёт ~30 минут — держим в памяти и берём новый за минуту до истечения. Ключ и токен — только в
+    заголовках; в журнал, ответ и исключения не попадают.
+    """
+
+    def __init__(self, provider: Provider, timeout_s: float = 90.0, client: httpx.Client | None = None) -> None:
+        extra = provider.extra or {}
+        if not provider.base_url or not provider.api_key_env or not extra.get("auth_url"):
+            raise ValueError(f"{provider.name}: нет base_url, auth_url или api_key_env")
+        self.provider = provider
+        self.auth_url = str(extra["auth_url"])
+        self.scope = str(extra.get("scope") or "GIGACHAT_API_PERS")
+        self.timeout_s = timeout_s
+        self._client = client
+        self._token: str | None = None
+        self._expires_at = 0.0
+
+    def _http(self) -> httpx.Client:
+        if self._client is None:
+            ca = self.provider.ca_bundle
+            if ca is not None and not ca.exists():
+                raise RuntimeError(f"нет сертификата Минцифры {ca} (см. README, раздел про GigaChat)")
+            self._client = httpx.Client(verify=str(ca) if ca else True, timeout=self.timeout_s)
+        return self._client
+
+    def _auth(self) -> str:
+        if self._token and time.time() < self._expires_at - 60:
+            return self._token
+        key = os.environ.get(self.provider.api_key_env or "")
+        if not key:
+            raise RuntimeError(f"нет ключа в переменной {self.provider.api_key_env} (см. .env.example)")
+        resp = self._http().post(
+            self.auth_url,
+            headers={"Authorization": f"Basic {key}", "RqUID": str(uuid.uuid4()), "Accept": "application/json"},
+            data={"scope": self.scope},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        self._token = str(data["access_token"])
+        exp = float(data.get("expires_at") or 0)
+        self._expires_at = exp / 1000 if exp > 1e11 else (exp or time.time() + 1500)
+        return self._token
+
+    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, max_tokens: int) -> ChatResponse:
+        body = {**to_gigachat(messages, tools), "model": self.provider.model, "max_tokens": max_tokens}
+        # temperature=0 GigaChat не принимает (нужно > 0); близкий к детерминированному — малый top_p
+        body["top_p"] = 0.01
+        resp = self._http().post(
+            f"{self.provider.base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {self._auth()}", "Accept": "application/json"},
+            json=body,
+        )
+        if resp.status_code == 401:  # токен отозван раньше срока — один повтор с новым
+            self._token = None
+            resp = self._http().post(
+                f"{self.provider.base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {self._auth()}", "Accept": "application/json"},
+                json=body,
+            )
+        resp.raise_for_status()
+        data = resp.json()
+        msg = data["choices"][0]["message"]
+        calls = []
+        fc = msg.get("function_call")
+        if fc:
+            args = fc.get("arguments")
+            calls.append(
+                {
+                    "id": f"gc-{uuid.uuid4().hex[:8]}",
+                    "type": "function",
+                    "function": {
+                        "name": fc.get("name"),
+                        "arguments": args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False),
+                    },
+                }
+            )
+        u = data.get("usage") or {}
+        return ChatResponse(
+            content=None if fc else msg.get("content"),
+            tool_calls=calls,
+            usage=Usage(
+                int(u.get("prompt_tokens", 0)),
+                int(u.get("completion_tokens", 0)),
+                int(u.get("precached_prompt_tokens", 0)),
+            ),
+            model=str(data.get("model", self.provider.model)),
+        )
+
+
 def make_provider(provider: Provider) -> ChatProvider:
     if provider.kind == "mock":
         return MockProvider()
     if provider.kind == "openai_compatible":
         return OpenAICompatibleProvider(provider)
-    # STUB: gigachat-client — клиент GigaChat (OAuth, сертификат, схема в системной инструкции) — I-20
-    raise NotImplementedError(f"провайдер {provider.kind} ещё не подключён (I-20)")
+    if provider.kind == "gigachat":
+        return GigaChatProvider(provider)
+    raise NotImplementedError(f"провайдер {provider.kind} не поддержан")
 
 
 class Journal:
