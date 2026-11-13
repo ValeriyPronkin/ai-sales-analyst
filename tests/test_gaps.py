@@ -48,7 +48,7 @@ def mutate(path: Path, rnd: random.Random) -> tuple[str, list[str]]:
     return wh, dates
 
 
-@pytest.mark.parametrize("seed", range(10))
+@pytest.mark.parametrize("seed", range(10), ids=lambda s: f"seed={s}")
 def test_mutated_gap_found_with_exact_dates(tmp_path: Path, seed: int) -> None:
     src = tmp_path / "src.db"
     make_export(src, seed)

@@ -46,7 +46,7 @@ def mutate(path: Path, rnd: random.Random, *, conflict: bool) -> tuple[str, str,
     return wh, d, len(copies), round(sum(c[8] for c in copies), 2)
 
 
-@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("seed", range(8), ids=lambda s: f"seed={s}")
 def test_mutated_exact_duplicates_found_and_revenue_unchanged(tmp_path: Path, seed: int) -> None:
     clean_src, dirty_src = tmp_path / "clean_src.db", tmp_path / "dirty_src.db"
     make_export(clean_src, seed)
@@ -60,7 +60,7 @@ def test_mutated_exact_duplicates_found_and_revenue_unchanged(tmp_path: Path, se
     assert dup_findings(tmp_path / "ref.db", "duplicate_exact") == []  # на чистой выгрузке ложных нет
 
 
-@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("seed", range(4), ids=lambda s: f"seed={s}")
 def test_mutated_key_conflict_found_first_line_kept(tmp_path: Path, seed: int) -> None:
     clean_src, dirty_src = tmp_path / "clean_src.db", tmp_path / "dirty_src.db"
     make_export(clean_src, seed)
@@ -74,7 +74,7 @@ def test_mutated_key_conflict_found_first_line_kept(tmp_path: Path, seed: int) -
     assert q(tmp_path / "ref.db", REVENUE_SQL) == q(tmp_path / "out.db", REVENUE_SQL)
 
 
-@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("seed", range(4), ids=lambda s: f"seed={s}")
 def test_chunks_overlapping_a_week_do_not_double_revenue(tmp_path: Path, seed: int) -> None:
     """Новый кусок выгрузки начинается на неделю раньше конца старого — в случайном месте (D-21)."""
     lines = make_export(tmp_path / "full.db", seed)

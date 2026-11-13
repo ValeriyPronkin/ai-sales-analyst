@@ -73,7 +73,7 @@ def findings(db: Path, cls: str) -> list[tuple[Any, ...]]:
     return q(db, "SELECT warehouse, value, note, rows FROM dq_findings WHERE class = ? ORDER BY period", (cls,))
 
 
-@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("seed", range(5), ids=lambda s: f"seed={s}")
 def test_mutated_date_format_found_and_iso(tmp_path: Path, seed: int) -> None:
     clean, dirty = pair(tmp_path, seed)
     wh, start = mutation(random.Random(seed))
@@ -92,7 +92,7 @@ def test_mutated_date_format_found_and_iso(tmp_path: Path, seed: int) -> None:
     assert q(tmp_path / "ref.db", REVENUE_SQL) == q(tmp_path / "out.db", REVENUE_SQL)
 
 
-@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("seed", range(5), ids=lambda s: f"seed={s}")
 def test_mutated_grams_converted_to_catalog_unit(tmp_path: Path, seed: int) -> None:
     clean, dirty = pair(tmp_path, seed)
     wh, start = mutation(random.Random(seed))
@@ -114,7 +114,7 @@ def test_mutated_grams_converted_to_catalog_unit(tmp_path: Path, seed: int) -> N
     assert q(tmp_path / "out.db", "SELECT COUNT(*) FROM sales WHERE unit = 'уп' AND unit_norm <> 'уп'") == [(0,)]
 
 
-@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("seed", range(5), ids=lambda s: f"seed={s}")
 def test_mutated_discount_fraction_found_and_scaled(tmp_path: Path, seed: int) -> None:
     clean, dirty = pair(tmp_path, seed)
     wh, start = mutation(random.Random(seed))
@@ -177,3 +177,12 @@ def test_switch_day_with_few_lines_decided_by_own_values() -> None:
     (ev,) = normalize_discounts(recs)
     assert (ev.first, ev.lines) == ("2025-03-03", 7)
     assert [r["discount_norm"] for r in recs if r["order_date"] == "2025-03-03"] == [5.0]
+
+
+def test_synthetic_export_is_deterministic(tmp_path: Path) -> None:
+    """Одинаковый seed — одинаковая выгрузка: упавший `[seed=N]` воспроизводится повтором (CI 13.11)."""
+    a, b = tmp_path / "a.db", tmp_path / "b.db"
+    export(a, 3)
+    export(b, 3)
+    dump = "SELECT * FROM sales_lines ORDER BY rowid"
+    assert q(a, dump) == q(b, dump)

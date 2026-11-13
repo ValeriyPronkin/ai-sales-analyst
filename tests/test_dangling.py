@@ -57,7 +57,7 @@ def rows_of(db: Path, rnd: random.Random) -> tuple[str, str]:
     return rnd.choice(WAREHOUSES), day(rnd.randrange(DAYS))
 
 
-@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("seed", range(8), ids=lambda s: f"seed={s}")
 def test_mutated_spelling_and_codes_in_report(tmp_path: Path, seed: int) -> None:
     rnd = random.Random(seed)
     src = tmp_path / "src.db"

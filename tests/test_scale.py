@@ -101,7 +101,7 @@ def findings(db: Path, cls: str) -> list[tuple[Any, ...]]:
     return rows
 
 
-@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("seed", range(6), ids=lambda s: f"seed={s}")
 @pytest.mark.parametrize("factor", [100, 1000])
 def test_mutated_scale_found_and_fixed(tmp_path: Path, seed: int, factor: int) -> None:
     src = tmp_path / "src.db"
