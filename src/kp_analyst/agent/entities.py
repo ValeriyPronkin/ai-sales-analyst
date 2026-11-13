@@ -251,6 +251,44 @@ _SURNAME_LIKE = re.compile(
 )
 
 
+_CAPITALIZED = re.compile(r"(?<![А-ЯЁа-яё])([А-ЯЁ][а-яё]{2,})(?![а-яё])")
+_GENITIVE_PREP = {"у", "от", "для", "без", "до", "из", "около", "после", "кроме"}
+
+
+def surname_lemmas(word: str, prev: str = "") -> set[str]:
+    """Начальные формы фамилии обоих родов по слову в любом падеже (07, п.2, D-63): «Петровой» → петрова, петров;
+    «Петрову» → петров, петрова; «Шаблоновым» → шаблонов; «Сосновского» → сосновский."""
+    w = norm(word)
+    out = set()
+    for end, repl in (
+        ("ского", ("ский",)),
+        ("скому", ("ский",)),
+        ("ским", ("ский",)),
+        ("ском", ("ский",)),
+        ("ской", ("ская", "ский")),
+        ("скую", ("ская",)),
+        ("ого", ("ий", "ой", "ый")),
+        ("ому", ("ий", "ой", "ый")),
+        ("ная", ("ная",)),
+        ("ную", ("ная",)),
+        ("ной", ("ная", "на")),
+        # «-ой/-ою» у фамилий на -ов/-ин — только женская (мужская — «-ым»)
+        ("ой", ("а",)),
+        ("ым", ("",)),
+        ("ом", ("",)),
+        ("ою", ("а",)),
+        ("у", ("", "а")),
+        ("е", ("",)),
+        # «-а» после «у/от/для…» — родительный мужской (женский был бы «-ой»)
+        ("а", ("",) if norm(prev) in _GENITIVE_PREP else ("", "а")),
+        ("ы", ("",)),
+    ):
+        if w.endswith(end) and len(w) - len(end) >= 3:
+            out |= {w[: len(w) - len(end)] + r for r in repl}
+            break
+    return out or {w}
+
+
 def _surname_forms(surname: str) -> set[str]:
     """Падежные формы фамилии обоих родов: «Петрова» ↔ «Петров», «Петровой», «Петрову»…"""
     w = norm(surname)
@@ -290,15 +328,25 @@ def load_managers(db: Path) -> list[ManagerRef]:
     return [ManagerRef(str(c), str(f).strip(), str(r), d) for c, f, r, d in rows]
 
 
+def _nominative(word: str, lemmas: set[str]) -> str:
+    """Для текста переспроса: женская форма на «-а» по слову в «-ой/-у», иначе слово как есть."""
+    w = norm(word)
+    fem = next((lm for lm in lemmas if lm.endswith("а") and lm != w), None)
+    base = fem if w.endswith(("ой", "ою", "у")) and fem else w
+    return base.capitalize()
+
+
 def resolve_manager(question: str, managers: list[ManagerRef], known_words: set[str]) -> Resolution:
     """Фамилия менеджера в вопросе → ФИО (дальше его скрывает псевдонимизатор); тёзки — переспрос; фамилии нет
     в справочнике, но есть похожие (фамилия или отчество от неё) — переспрос со списком, без вызова модели."""
     q = question
-    for m in _SURNAME_LIKE.finditer(question):
+    for m in _CAPITALIZED.finditer(question):
         word = m.group(1)
         if norm(word) in known_words:
             continue  # город, клиент, категория — не фамилия
-        hits = [r for r in managers if norm(word) in _surname_forms(r.fio.split()[0])]
+        before = question[: m.start(1)].split()
+        lemmas = surname_lemmas(word, before[-1] if before else "")
+        hits = [r for r in managers if norm(r.fio.split()[0]) in lemmas]
         if len(hits) == 1:
             q = q.replace(word, hits[0].fio, 1)
             continue
@@ -312,18 +360,28 @@ def resolve_manager(question: str, managers: list[ManagerRef], known_words: set[
                 f"«{word}» — в справочнике несколько менеджеров: {listed}. Если вопросу нужен один из них — "
                 "переспроси, кого имели в виду, назвав их так же (код, фамилия, город).",
             )
-        stem = norm(word)[:-1] if norm(word).endswith("а") else norm(word)
+        if not _SURNAME_LIKE.fullmatch(word):
+            continue  # не похоже на фамилию — «такой нет, похожие» не предлагаем
+        stems = {lm[:-1] if lm.endswith("а") else lm for lm in lemmas}
         similar = [
             r
             for r in managers
-            if any(norm(p).startswith(stem) for p in r.fio.split()[1:])
-            or _distance(norm(r.fio.split()[0]), norm(word)) <= 1
+            if any(norm(p).startswith(st) for p in r.fio.split()[1:] for st in stems if len(st) >= 4)
+            or any(_distance(norm(r.fio.split()[0]), lm) <= 1 for lm in lemmas)
         ]
+        if not similar and re.search(r"менедж", question, re.IGNORECASE):
+            return Resolution(
+                question,
+                [],
+                f"Менеджера с фамилией {sorted(lemmas, key=len)[-1].capitalize()} в справочнике нет. Назовите, "
+                "пожалуйста, город или код менеджера — или спросите «какие менеджеры работают в …».",
+            )
         if similar:
             listed = "; ".join(r.label() for r in similar)
             return Resolution(
                 question,
                 [],
-                f"Менеджера с фамилией {word} в справочнике нет. Похожие: {listed}. Кого имели в виду?",
+                f"Менеджера с фамилией {_nominative(word, lemmas)} в справочнике нет. Похожие: {listed}. "
+                "Кого имели в виду?",
             )
     return Resolution(q, [], None)

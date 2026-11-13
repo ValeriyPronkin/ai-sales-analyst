@@ -23,6 +23,7 @@ from kp_analyst.metrics.query import (
     _check_month,
     _connect,
     clean_db_path,
+    manager_info,
     spike_notes,
 )
 
@@ -60,6 +61,7 @@ class ReturnsResult:
     anomalies: list[str]
     caveats: list[str]
     passport: dict[str, Any] = field(default_factory=dict)
+    managers: dict[str, dict[str, Any]] = field(default_factory=dict)  # даты, клиенты в CRM, род (D-63)
 
     def payload(self) -> dict[str, Any]:
         out = asdict(self)
@@ -222,6 +224,11 @@ def returns_breakdown(
             if set(flt) <= {"region", "reason"}
             else []
         )
+        managers = (
+            manager_info(conn, {str(r.get("manager")) for r in rows} | set(flt.get("manager", [])))
+            if by == "manager" or "manager" in flt
+            else {}
+        )
     finally:
         conn.close()
     caveats = []
@@ -255,6 +262,7 @@ def returns_breakdown(
         anomalies,
         caveats,
         passport,
+        managers,
     )
 
 

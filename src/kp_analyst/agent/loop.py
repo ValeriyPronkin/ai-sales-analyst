@@ -306,8 +306,9 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 период данных нет: скажи об этом и укажи период, за который данные есть (data_coverage).
 3. Если в caveats есть оговорки, которые меняют вывод, — перескажи их одной фразой с суммой, как есть. \
 Не пиши, что оговорка «не влияет» на итог: по данным это не проверить.
-4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…). Род менеджера не известен — \
-строй фразы без рода: «manager#M1 — увольнение 2026-05-29», «у manager#M1 выручка 0», а не «уволен/уволена».
+4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…). Род менеджера — managers[код].gender \
+(«ж» / «м»): согласуй глаголы и местоимения («manager#M1 просела», «её клиенты»). Рода нет — фразы без рода: \
+«у manager#M1 наибольшее падение», «manager#M1 — увольнение 2026-05-29».
 5. Считаешь только то, что дают инструменты: выручку, её сравнение по периодам и срезам, средний чек (avg_check — \
 на заказ, avg_per_client — на клиента), тоннаж, возвраты, выполнение плана, клиентов, менеджеров, возвраты в \
 разрезе. Если вопрос о \
@@ -436,9 +437,10 @@ def today_iso() -> str:
 
 # Ответ модели проверке, а не человеку (П-11, П-23): человек первого ответа не видел
 CHECKER_TALK = re.compile(
-    r"признаю\s+ошибк\w*|я\s+(?:сказал|написал|ошиб\w*|указал)|исправля\w*\s+(?:ответ|формулиров\w*)|"
-    r"пересобира\w*|перепроверя\w*|по\s+(?:вашему|замечанию|списку\s+полей)|как\s+вы\s+указали|"
-    r"предыдущ\w+\s+ответ\w*|ранее\s+я",
+    r"признаю\w*|поправк\w*\s+к\s+(?:формулировк|ответ|сказанн)\w*|уточня\w*\s+формулировк\w*|"
+    r"я\s+(?:сказал|написал|ошиб\w*|указал|имел\s+в\s+виду)|исправляю|исправлю|пересобира\w*|перепроверя\w*|"
+    r"по\s+(?:вашему|замечанию|списку\s+полей)|как\s+вы\s+указали|предыдущ\w+\s+ответ\w*|ранее\s+я|"
+    r"в\s+прошлом\s+ответе|моя\s+ошибка",
     re.IGNORECASE,
 )
 RETRY_TALK = (
@@ -454,6 +456,30 @@ RETRY_TECH = (
     "В ответе технические имена: {names}. Человек их не знает — назови словами (например, «выручка в день», "
     "«доля возвратов», «выполнение плана», «справочник клиентов»), без имён полей, таблиц, файлов и инструментов."
 )
+
+
+_SENTENCE = re.compile(r"[^.!?\n]*[.!?]?")
+
+
+# «Фамилий в данных нет», «менеджеры обозначены кодами» — неправда: ФИО в справочнике есть, их показывает код (07, п.2)
+NO_NAMES_CLAIM = re.compile(
+    r"фамили\w*[^.\n]{0,40}?\bнет\b|обозначены\s+(?:только\s+)?кодами|(?:есть|видны)\s+только\s+коды",
+    re.IGNORECASE,
+)
+RETRY_NAMES = (
+    "ФИО менеджеров в справочнике есть — их показывает человеку код вместо manager#КОД; по фамилии менеджера ищет "
+    "код до тебя. Не пиши, что фамилий нет или что менеджеры обозначены кодами. Называй менеджеров manager#КОД."
+)
+
+
+def cut_checker_talk(text: str) -> str:
+    """Предложения, обращённые к проверке, — вырезаются, если повтор их не убрал (07, п.1, D-63)."""
+    out_lines = []
+    for line in text.splitlines():
+        kept = "".join(m.group(0) for m in _SENTENCE.finditer(line) if not CHECKER_TALK.search(m.group(0)))
+        if kept.strip() or not line.strip():
+            out_lines.append(kept.strip() if CHECKER_TALK.search(line) else line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
 
 
 def technical_names(text: str) -> list[str]:
@@ -550,6 +576,17 @@ def major_caveats(caveats: list[str], total: float) -> list[str]:
     return out
 
 
+_PLAN_WORD = re.compile(r"(?<![а-яё])план\w*", re.IGNORECASE)
+_MANAGER_WORD = re.compile(r"(?<![а-яё])менеджер\w*", re.IGNORECASE)
+PLAN_BY_MANAGER_LINE = (
+    "Плана по менеджерам в данных нет: план задан только по регионам и категориям; по менеджерам — изменение к "
+    "прошлому периоду."
+)
+PLAN_BY_MANAGER_HINT = (
+    "Вопрос связывает план и менеджеров. Плана по менеджерам нет (только регионы и категории) — строку об этом код "
+    "уже добавил. Выполнение плана покажи по региону (plan_fact), а по менеджерам — изменение к прошлому периоду "
+    "такой же длины (compare_revenue by=manager) и назови, к какому периоду."
+)
 _PERIOD_WORDS = re.compile(
     r"\b(?:19|20)\d{2}\b|(?<![а-яё])(?:прошл|позапрошл|прошедш|предыдущ|эт|текущ|следующ)\w*\s+(?:год|месяц|квартал)|"
     r"(?<![а-яё])(?:январ|феврал|март|апрел|ма[йяе]|июн|июл|август|сентябр|октябр|ноябр|декабр)\w*|квартал",
@@ -1205,6 +1242,10 @@ def answer_issues(
     if talk:
         prompts.append(RETRY_TALK.format(phrase=talk.group(0)))
         issues.append(f"ответ обращается к проверке: «{talk.group(0)}»")
+    names = NO_NAMES_CLAIM.search(text)
+    if names:
+        prompts.append(RETRY_NAMES)
+        issues.append(f"ответ говорит, что фамилий нет: «{names.group(0)}»")
     tech = technical_names(text)
     if tech:
         prompts.append(RETRY_TECH.format(names=", ".join(tech[:5])))
@@ -1259,6 +1300,7 @@ class Agent:
         mres = resolve_manager(question, manager_index(), set(index.client_vocab) | {norm(r) for r in index.regions})
         if mres.clarify:
             return AskResult(qid, "clarify", mres.clarify, model=served_model(self.llm.provider_cfg))
+        manager_named = mres.question != question or mres.hint is not None
         question = mres.question
         # Названия городов и клиентов: другое написание → точное + допущение; несколько похожих → переспрос (D-40)
         res = resolve(question, index)
@@ -1274,6 +1316,10 @@ class Agent:
             messages.append({"role": "system", "content": context_message(ctx)})
         if mres.hint:
             messages.append({"role": "system", "content": mres.hint})
+        plan_by_manager = bool(_PLAN_WORD.search(question) and (_MANAGER_WORD.search(question) or manager_named))
+        if plan_by_manager:
+            # плана по менеджерам нет (П-17, 07 п.3, D-63): сказать первой строкой — код; «просел» — к прошлому периоду
+            messages.append({"role": "system", "content": PLAN_BY_MANAGER_HINT})
         if (
             ctx
             and ctx.get("by")
@@ -1330,6 +1376,10 @@ class Agent:
                     messages.append({"role": "assistant", "content": last_text})
                     messages.append({"role": "user", "content": " ".join(prompts) + " Дай ответ заново."})
                     continue
+                if CHECKER_TALK.search(last_text):
+                    # повтор не помог — вырезаем обращения к проверке; это подача, а не ошибка в числах
+                    last_text = cut_checker_talk(last_text)
+                    issues = [i for i in issues if not i.startswith("ответ обращается к проверке")]
                 status = "unverified" if bad or issues else "ok"
                 answer = mark_unverified(last_text, bad) if bad else last_text
                 tail = tail_line(last_text, payloads)
@@ -1362,6 +1412,8 @@ class Agent:
             result.answer = with_understood_line(result.answer, line)
         said = rel or assumption
         absent = said.absent_line(data_last_date()) if said else None
+        if plan_by_manager and result.status in ("ok", "unverified"):
+            result.answer = PLAN_BY_MANAGER_LINE + "\n" + result.answer
         plan_alt = next((p["assumption"] for p in payloads if p.get("assumption")), None)
         if plan_alt and result.status in ("ok", "unverified"):
             # плана за период вопроса нет — взят ближайший год с планом; допущение пишет код (П-8, D-58)

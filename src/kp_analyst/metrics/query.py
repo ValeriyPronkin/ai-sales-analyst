@@ -267,7 +267,8 @@ def manager_info(conn: sqlite3.Connection, codes: set[str]) -> dict[str, dict[st
     if not raw:
         return {}
     rows = conn.execute(
-        f"SELECT manager_code, hire_date, fire_date FROM managers WHERE manager_code IN ({','.join('?' * len(raw))})",
+        f"SELECT manager_code, hire_date, fire_date, fio FROM managers "
+        f"WHERE manager_code IN ({','.join('?' * len(raw))})",
         raw,
     ).fetchall()
     crm = dict(
@@ -278,9 +279,27 @@ def manager_info(conn: sqlite3.Connection, codes: set[str]) -> dict[str, dict[st
         ).fetchall()
     )
     return {
-        f"{MANAGER_PREFIX}{code}": {"hire_date": hire, "fire_date": fire, "crm_clients": int(crm.get(code, 0))}
-        for code, hire, fire in rows
+        f"{MANAGER_PREFIX}{code}": {
+            "hire_date": hire,
+            "fire_date": fire,
+            "crm_clients": int(crm.get(code, 0)),
+            "gender": gender_by_patronymic(fio),  # род для согласования фраз (07 п.4, D-63); ФИО не уходит
+        }
+        for code, hire, fire, fio in rows
     }
+
+
+def gender_by_patronymic(fio: Any) -> str | None:
+    """Род по отчеству: «-вна/-чна/кызы» → «ж», «-вич/-ич/оглы» → «м»; не понять — None (тогда фразы без рода)."""
+    parts = str(fio or "").split()
+    if len(parts) < 3:
+        return None
+    p = parts[2].lower()
+    if p.endswith(("вна", "чна", "кызы")):
+        return "ж"
+    if p.endswith(("вич", "ич", "оглы")):
+        return "м"
+    return None
 
 
 def months_in(month_from: str, month_to: str) -> int:

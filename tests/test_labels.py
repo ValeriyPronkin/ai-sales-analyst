@@ -27,6 +27,8 @@ def db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             ("M4", "Примеров Артём Петрович", "Бета", "", "2020-01-01", None),
             ("M5", "Чужаков Олег Иванович", "Бета", "", "2020-01-01", None),
             ("M6", "Ушедшая Анна Петровна", "Альфа", "", "2020-01-01", "2025-01-31"),
+            ("M8", "Сидорова Ольга Ивановна", "Альфа", "", "2020-01-01", None),
+            ("M9", "Сидоров Иван Олегович", "Бета", "", "2020-01-01", None),
         ],
     )
     conn.commit()
@@ -94,3 +96,118 @@ def test_manager_by_surname(db: Path) -> None:
     assert none.clarify and none.clarify.startswith("Менеджера с фамилией Петрова в справочнике нет")
     assert "M6 Ушедшая А.П. (Альфа, увольнение 2025-01-31)" in none.clarify  # отчество от «Петров»
     assert resolve_manager("Выручка Альфы за март", ms, set()).clarify is None
+
+
+@pytest.mark.parametrize(
+    "talk",
+    [
+        "Поправка к формулировке: я написал не «в выгрузке нет».",
+        "Я написал неточно.",
+        "Признаю: формулировка была неверной.",
+        "Исправляю ответ.",
+        "Перепроверяю по данным.",
+        "Уточняю формулировку.",
+        "В прошлом ответе было иначе.",
+        "Моя ошибка — не тот месяц.",
+    ],
+)
+def test_each_checker_phrase_found_and_cut(talk: str) -> None:
+    """07, п.1 (D-63): фраза, обращённая к проверке или к своему прошлому ответу, — найдена и вырезана."""
+    from kp_analyst.agent.loop import cut_checker_talk
+
+    assert CHECKER_TALK.search(talk)
+    assert cut_checker_talk(f"{talk} Выручка Альфы — 1 300 ₽.") == "Выручка Альфы — 1 300 ₽."
+
+
+@pytest.mark.parametrize(
+    "fine",
+    ["Исправлен масштаб: 3 строки, склад W01.", "Уточните, пожалуйста, город.", "Ошибки в данных: дубли 705 строк."],
+)
+def test_ordinary_sentences_kept(fine: str) -> None:
+    from kp_analyst.agent.loop import cut_checker_talk
+
+    assert not CHECKER_TALK.search(fine) and cut_checker_talk(fine) == fine
+
+
+def test_talk_cut_when_retry_did_not_help(tmp_path: Path, db: Path) -> None:
+    agent, _ = make_agent(
+        tmp_path,
+        db,
+        scripted(
+            tool_call({}),
+            text("Поправка к формулировке: я написал не то. Выручка — 2 000 ₽."),
+            text("Поправка к формулировке: теперь верно. Выручка — 2 000 ₽."),
+        ),
+    )
+    r = agent.ask("Какая выручка за всё время?")
+    assert r.status == "ok" and "Поправка" not in r.answer and "Выручка — 2 000 ₽." in r.answer
+
+
+@pytest.mark.parametrize(
+    ("question", "code"),
+    [
+        ("Сколько продал Чужаков?", "Чужаков Олег Иванович"),
+        ("Что у Чужакова?", "Чужаков Олег Иванович"),
+        ("Сколько клиентов у Сидоровой?", "Сидорова Ольга Ивановна"),
+        ("Выполнила ли план по менеджеру Сидоровой?", "Сидорова Ольга Ивановна"),
+        ("Сравни с Сидоровым", "Сидоров Иван Олегович"),
+        ("Что у Сидорова?", "Сидоров Иван Олегович"),
+        ("Отдай клиентов Чужакову", "Чужаков Олег Иванович"),
+    ],
+)
+def test_surname_in_any_case(db: Path, question: str, code: str) -> None:
+    """07, п.2 (D-63): фамилия в косвенном падеже → начальная форма нужного рода → ФИО из справочника."""
+    r = resolve_manager(question, load_managers(db), set())
+    assert r.clarify is None and r.hint is None and code in r.question
+
+
+def test_unknown_surname_in_oblique_case(db: Path) -> None:
+    r = resolve_manager("Как дела у менеджера Петровой?", load_managers(db), set())
+    assert r.clarify and r.clarify.startswith("Менеджера с фамилией Петрова в справочнике нет. Похожие:")
+    r2 = resolve_manager("Как работает менеджер Кузнецова?", load_managers(db), set())
+    assert r2.clarify and r2.clarify.startswith("Менеджера с фамилией Кузнецова в справочнике нет")
+
+
+def test_no_names_claim_retried() -> None:
+    from kp_analyst.agent.loop import NO_NAMES_CLAIM
+
+    assert NO_NAMES_CLAIM.search("Фамилий в данных нет, менеджеры обозначены кодами.")
+    assert NO_NAMES_CLAIM.search("В выгрузке есть только коды менеджеров.")
+    assert not NO_NAMES_CLAIM.search("Лидер — Сидорова О.И., 1 300 ₽.")
+
+
+@pytest.mark.parametrize("question", ["Кто из менеджеров не выполнил план?", "Сидорова выполнила план за январь?"])
+def test_plan_by_manager_said_by_code(tmp_path: Path, db: Path, question: str) -> None:
+    """07, п.3 (D-63): вопрос связывает план и менеджера — первая строка от кода «плана по менеджерам нет»."""
+    from kp_analyst.agent.loop import PLAN_BY_MANAGER_LINE
+
+    agent, mock = make_agent(tmp_path, db, scripted(tool_call({}), text("Выручка — 2 000 ₽.")))
+    r = agent.ask(question)
+    assert r.answer.splitlines()[0] == PLAN_BY_MANAGER_LINE
+    assert any("Плана по менеджерам нет" in str(m.get("content")) for m in mock.calls[0])
+
+
+def test_plan_without_manager_no_line(tmp_path: Path, db: Path) -> None:
+    from kp_analyst.agent.loop import PLAN_BY_MANAGER_LINE
+
+    agent, _ = make_agent(tmp_path, db, scripted(tool_call({}), text("Выручка — 2 000 ₽.")))
+    assert PLAN_BY_MANAGER_LINE not in agent.ask("Выполнили план в январе?").answer
+
+
+def test_gender_from_patronymic_reaches_model_not_fio(tmp_path: Path, db: Path) -> None:
+    """07, п.4 (D-63): род менеджера — по отчеству, в справке о менеджерах; ФИО и отчество в модель не уходят."""
+    import json
+
+    from kp_analyst.metrics.query import gender_by_patronymic
+
+    assert gender_by_patronymic("Сидорова Ольга Ивановна") == "ж"
+    assert gender_by_patronymic("Сидоров Иван Олегович") == "м"
+    assert gender_by_patronymic("Сидоров") is None
+    agent, mock = make_agent(
+        tmp_path, db, scripted(tool_call({"filters": {"manager": "manager#M7"}}), text("manager#M7 — 2 000 ₽."))
+    )
+    agent.ask("Сколько продал Тестов?")
+    payload = json.loads(next(m["content"] for m in mock.calls[-1] if m["role"] == "tool"))
+    assert payload["managers"]["manager#M7"]["gender"] == "м"
+    sent = json.dumps(mock.calls, ensure_ascii=False)
+    assert "Пётр" not in sent and "Сергеевич" not in sent

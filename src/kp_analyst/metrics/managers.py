@@ -11,7 +11,14 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from kp_analyst.metrics.query import MANAGER_PREFIX, NOT_FOUND_PREFIX, QueryError, _connect, clean_db_path
+from kp_analyst.metrics.query import (
+    MANAGER_PREFIX,
+    NOT_FOUND_PREFIX,
+    QueryError,
+    _connect,
+    clean_db_path,
+    gender_by_patronymic,
+)
 
 FORMULA = (
     "Работает — в справочнике менеджеров нет даты увольнения или она позже последнего дня продаж в выгрузке. "
@@ -67,7 +74,7 @@ def list_managers(*, filters: dict[str, Any] | None = None, db: Path | None = No
             where = f"m.region IN ({','.join('?' * len(flt['region']))})"
             params = flt["region"]
         rows = conn.execute(
-            f"""SELECT m.manager_code, m.region, m.hire_date, m.fire_date,
+            f"""SELECT m.manager_code, m.region, m.hire_date, m.fire_date, m.fio,
                        (SELECT COUNT(*) FROM sales s WHERE s.manager_code = m.manager_code AND s.in_revenue = 1),
                        (SELECT MAX(s.month) FROM sales s WHERE s.manager_code = m.manager_code AND s.in_revenue = 1),
                        (SELECT COUNT(*) FROM clients c WHERE c.manager_code = m.manager_code)
@@ -94,13 +101,14 @@ def list_managers(*, filters: dict[str, Any] | None = None, db: Path | None = No
     finally:
         conn.close()
     out_rows = []
-    for code, region, hire, fire, lines, last, crm in rows:
+    for code, region, hire, fire, fio, lines, last, crm in rows:
         working = not fire or (as_of is not None and str(fire) > str(as_of))
         out_rows.append(
             {
                 "manager": f"{MANAGER_PREFIX}{code}",
                 "region": region,
                 "working": working,
+                "gender": gender_by_patronymic(fio),
                 "hire_date": hire,
                 "fire_date": fire or None,
                 "sales_lines": int(lines),
