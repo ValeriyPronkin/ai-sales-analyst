@@ -63,6 +63,7 @@ class SpikeItem:
     norm: float
     z: float | None
     in_answer: bool  # дороже порога ответа (П-9) — называется в ответе; нет — только здесь
+    candidate: bool = False  # только линейная (чувствительная) модель — «кандидат, проверить» (D-62)
 
 
 def spikes(db: Path = DEFAULT_OUT, min_share: float | None = None) -> list[SpikeItem]:
@@ -71,12 +72,13 @@ def spikes(db: Path = DEFAULT_OUT, min_share: float | None = None) -> list[Spike
     conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
     try:
         rows = conn.execute(
-            "SELECT warehouse, value, period, rows, amount, note FROM dq_findings WHERE class = 'returns_spike'"
+            "SELECT warehouse, value, period, rows, amount, note, class FROM dq_findings "
+            "WHERE class IN ('returns_spike', 'returns_spike_candidate')"
         ).fetchall()
     finally:
         conn.close()
     out = []
-    for sl, code, month, n, amount, note in rows:
+    for sl, code, month, n, amount, note, cls in rows:
         share_s, norm_s, z_s = [*str(note).split("|"), "", "", ""][:3]
         share = float(share_s or 0)
         out.append(
@@ -89,7 +91,8 @@ def spikes(db: Path = DEFAULT_OUT, min_share: float | None = None) -> list[Spike
                 share,
                 float(norm_s or 0),
                 float(z_s) if z_s else None,
-                share >= threshold,
+                share >= threshold and cls == "returns_spike",
+                cls == "returns_spike_candidate",
             )
         )
     return sorted(out, key=lambda x: -x.share)
@@ -108,10 +111,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"- {what}: {it.rows} строк, {money}" + (f" — {it.hint}" if it.hint else ""))
     found = spikes(args.db)
     if found:
-        print(f"\nВсплески возвратов по коду причины ({sum(x.in_answer for x in found)} из {len(found)} — в ответах):")
+        print(
+            f"\nВсплески возвратов по коду причины ({sum(x.in_answer for x in found)} из {len(found)} — в ответах, "
+            f"{sum(x.candidate for x in found)} — кандидаты, проверить):"
+        )
     for sp in found:
         z = "код раньше не встречался" if sp.z is None else f"z = {sp.z:g}"
-        where = "в ответе" if sp.in_answer else "ниже порога ответа"
+        where = (
+            "кандидат (чувствительная модель), проверить"
+            if sp.candidate
+            else ("в ответе" if sp.in_answer else "ниже порога ответа")
+        )
         print(
             f"- {sp.slice} · {sp.code} · {sp.month}: {sp.rows} возвратов, "
             + f"{sp.amount:,.0f} ₽".replace(",", " ")

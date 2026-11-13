@@ -21,11 +21,21 @@ from kp_analyst.etl.normalize import load_dictionaries, norm_key
 
 CLIENT_PREFIX = "client#"
 UNKNOWN_CATEGORY = "не определена"
-RETURN_CATEGORY = (
-    f"COALESCE((SELECT p.category FROM products p WHERE p.product_id = r.product_id), '{UNKNOWN_CATEGORY}')"
-)
 MANAGER_PREFIX = "manager#"
 OTHER_GROUP = "прочие"
+# Срез возврата (D-61): колонки, которые ETL взял из строки того же товара в заказе (иначе — из заказа)
+RETURN_EXPR: dict[str, str] = {
+    "region": f"COALESCE(r.region, '{UNKNOWN_REGION}')",
+    "client": f"'{CLIENT_PREFIX}' || r.client_id",
+    "manager": f"'{MANAGER_PREFIX}' || COALESCE(r.manager_code, '?')",
+    "crm_manager": f"'{MANAGER_PREFIX}' || COALESCE((SELECT cl.manager_code FROM clients cl "
+    "WHERE cl.client_id = r.client_id), '?')",
+    "warehouse": "r.warehouse",
+    "channel": f"COALESCE(r.channel, '{UNKNOWN_REGION}')",
+    "category": f"COALESCE(r.category, '{UNKNOWN_CATEGORY}')",
+    "month": "r.month",
+}
+RETURN_CATEGORY = RETURN_EXPR["category"]
 MAX_LIMIT = 50
 KNOWN_MAX = 30  # «какие есть» — список, только если значений не больше
 EMPTY_STATUS_NOTE_SHARE = 0.01  # D-20: долю пустого статуса пишем, если она больше 1 %
@@ -541,8 +551,7 @@ def _returns(
 
     Регион, клиент, менеджер и склад возврата — через его заказ.
     """
-    # Срез возврата — через его заказ: «заказ есть в продажах с этим значением» (IN-подзапрос по индексу заказа).
-    # Прежний вариант — все измерения для всех строк продаж и соединение без индекса — стоил ~4–11 с (П-10, D-60).
+    # Срез возврата — по строке того же товара в заказе (D-61): один возврат — одна группа любого измерения
     where, params = ["1 = 1"], []
     if month_from:
         where.append("r.month >= ?")
@@ -553,13 +562,7 @@ def _returns(
     period_where, period_params = list(where), list(params)
     filtered = False
     for dim, values in flt.items():
-        marks = ",".join("?" * len(values))
-        if dim == "month":
-            where.append(f"r.month IN ({marks})")
-        elif dim == "category":  # категория возврата — по его товару, а не по заказу
-            where.append(f"{RETURN_CATEGORY} IN ({marks})")
-        else:
-            where.append(f"r.order_id IN (SELECT s.order_id FROM sales s WHERE {DIMENSIONS[dim]} IN ({marks}))")
+        where.append(f"{RETURN_EXPR[dim]} IN ({','.join('?' * len(values))})")
         filtered = filtered or dim != "month"
         params.extend(values)
     base = "FROM returns r"
@@ -567,8 +570,7 @@ def _returns(
         f"SELECT COUNT(*), COALESCE(SUM(r.amount), 0) {base} WHERE {' AND '.join(where)}", params
     ).fetchone()
     un_count, un_amount = conn.execute(
-        f"SELECT COUNT(*), COALESCE(SUM(r.amount), 0) {base} WHERE {' AND '.join(period_where)} "
-        "AND r.order_id NOT IN (SELECT order_id FROM sales WHERE order_id IS NOT NULL)",
+        f"SELECT COUNT(*), COALESCE(SUM(r.amount), 0) {base} WHERE {' AND '.join(period_where)} AND r.matched IS NULL",
         period_params,
     ).fetchone()
     reasons = conn.execute(

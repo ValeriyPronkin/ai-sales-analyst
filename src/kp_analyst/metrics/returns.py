@@ -14,14 +14,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from kp_analyst.etl.build import UNKNOWN_REGION
 from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.metrics.query import (
-    CLIENT_PREFIX,
     DIMENSIONS,
-    MANAGER_PREFIX,
     NOT_FOUND_PREFIX,
-    RETURN_CATEGORY,
+    RETURN_EXPR,
     QueryError,
     _check_month,
     _connect,
@@ -39,20 +36,10 @@ FORMULA = (
     "(норма колебаний по истории среза, D-55), только дороже порога ответа (П-9)."
 )
 
-# Выражение измерения над возвратом `r` и атрибутами его заказа `o`
-_ORDER_SUB = (
-    "SELECT s.order_id, MIN(s.region) AS region, MIN(s.client_id) AS client_id, MIN(s.manager_code) AS manager_code, "
-    "MIN(s.warehouse) AS warehouse, MIN(s.channel) AS channel FROM sales s GROUP BY s.order_id"
-)
+# Выражение измерения над возвратом — колонки среза из ETL (D-61); причина — код как есть
 _EXPR = {
-    "region": f"COALESCE(o.region, '{UNKNOWN_REGION}')",
-    "client": f"'{CLIENT_PREFIX}' || o.client_id",
-    "manager": f"'{MANAGER_PREFIX}' || COALESCE(o.manager_code, '?')",
-    "warehouse": "o.warehouse",
-    "channel": f"COALESCE(o.channel, '{UNKNOWN_REGION}')",
-    "category": RETURN_CATEGORY,
+    **{d: RETURN_EXPR[d] for d in RETURN_DIMS if d in RETURN_EXPR},
     "reason": "COALESCE(NULLIF(TRIM(r.reason_code), ''), 'пусто')",
-    "month": "r.month",
 }
 # Та же группа в выручке (для доли к выручке); причины у выручки нет
 _SALES_EXPR = {d: DIMENSIONS[d] for d in ("region", "client", "manager", "warehouse", "channel", "category", "month")}
@@ -106,7 +93,7 @@ def returns_breakdown(
     limit = max(1, min(int(limit), 50))
     conn = _connect(db or clean_db_path())
     try:
-        base = f"FROM returns r LEFT JOIN ({_ORDER_SUB}) o ON o.order_id = r.order_id"
+        base = "FROM returns r"
         period_w, period_p = [], []
         if month_from:
             period_w.append("r.month >= ?")
@@ -141,7 +128,7 @@ def returns_breakdown(
         count, amount = conn.execute(f"SELECT COUNT(*), COALESCE(SUM(r.amount), 0) {base} WHERE {w}", params).fetchone()
         un_n, un_a = conn.execute(
             f"SELECT COUNT(*), COALESCE(SUM(r.amount), 0) {base} WHERE {' AND '.join(period_w) or '1 = 1'} "
-            "AND o.order_id IS NULL",
+            "AND r.matched IS NULL",
             period_p,
         ).fetchone()
         # выручка того же среза (кроме причины — у выручки её нет) и периода

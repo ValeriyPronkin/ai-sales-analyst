@@ -108,3 +108,21 @@ def test_no_spikes_before_min_history() -> None:
     returns, revenue = synthetic(2)
     returns.append({"month": MONTHS[MIN_HISTORY - 1], "code": "A", "region": "Большой", "amount": 10_000_000.0})
     assert not found(find_spikes(returns, revenue), "Большой", "A", MONTHS[MIN_HISTORY - 1])
+
+
+def test_two_levels_close_the_gap() -> None:
+    """D-62 (решение человека): ответ — логарифмы; dq_report — ещё и линейная «кандидат, проверить». Вместе
+    уровни находят ×5 всегда, а ложные линейной в ответ не идут (их класс — returns_spike_candidate)."""
+    rates = {}
+    for factor in (3.0, 5.0):
+        hit_answer = hit_any = 0
+        for seed in range(50):
+            returns, revenue = synthetic(seed)
+            where = spike(returns, random.Random(3000 + seed), factor)
+            log_hit = found(find_spikes(returns, revenue), *where)
+            hit_answer += log_hit
+            hit_any += log_hit or found(find_spikes(returns, revenue, "linear"), *where)
+        rates[factor] = (hit_answer / 50, hit_any / 50)
+    print(f"\nответ / ответ+кандидаты: {rates}")
+    assert rates[5.0][1] == 1.0 and rates[3.0][1] >= 0.85
+    assert all(a <= b for a, b in rates.values())

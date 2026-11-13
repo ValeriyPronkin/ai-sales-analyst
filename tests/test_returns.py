@@ -45,6 +45,11 @@ def test_spike_findings_in_answer_only_above_threshold(db: Path) -> None:
         "INSERT INTO dq_findings VALUES ('returns_spike', 'returns.reason_code', ?, '2025-02', ?, '', 1, ?, ?)",
         [("R09", "вся компания", 120.0, "0.240000|0.000000|"), ("R02", "вся компания", 30.0, "0.006000|0.001|4.2")],
     )
+    # кандидат чувствительной модели (D-62) — только в dq_report, в ответ не идёт даже при большой доле
+    conn.execute(
+        "INSERT INTO dq_findings VALUES ('returns_spike_candidate', 'returns.reason_code', 'R02', '2025-02', "
+        "'вся компания', '', 1, 30.0, '0.500000|0.001|5.0')"
+    )
     conn.commit()
     conn.close()
     r = returns_breakdown(by="reason", month_from="2025-02", month_to="2025-02")
@@ -61,3 +66,39 @@ def test_filters_and_outcomes(db: Path) -> None:
     assert returns_breakdown(month_from="2024-01", month_to="2024-12").outcome == "no_rows"
     with pytest.raises(QueryError):
         returns_breakdown(by="phone")
+
+
+def test_return_attributed_to_its_product_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """07, п.6 (D-61): заказ из двух строк с разными менеджерами и складами — возврат товара 20 относится к строке
+    этого товара (M8, склад WB), а не к обоим; сумма возвратов по группам любого измерения = итог среза."""
+    from kp_analyst.metrics.returns import RETURN_DIMS
+
+    src = make_source(tmp_path / "source.db")
+    conn = sqlite3.connect(src)
+    conn.executemany(
+        "INSERT INTO sales_lines VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            ("MIX", 1, "2025-02-03", 1, 10, 1, "шт", 100, 100, 0, "WA", 2, "M7"),
+            ("MIX", 2, "2025-02-03", 1, 20, 1, "шт", 200, 200, 0, "WB", 2, "M8"),
+        ],
+    )
+    conn.execute("INSERT INTO returns VALUES ('R-MIX', '2025-02-20', 'MIX', 20, 1, 80.0, 'R01', '')")
+    conn.commit()
+    conn.close()
+    out = tmp_path / "clean.db"
+    build([src], out, DICTS)
+    monkeypatch.setenv("KP_CLEAN_DB", str(out))
+    total = returns_breakdown(month_from="2025-02", month_to="2025-02").amount
+    for dim in RETURN_DIMS:
+        r = returns_breakdown(by=dim, month_from="2025-02", month_to="2025-02", limit=50)
+        assert round(sum(x["amount"] for x in r.rows), 2) == total, dim
+    by_mgr = {
+        x["manager"]: x["amount"]
+        for x in returns_breakdown(by="manager", month_from="2025-02", month_to="2025-02").rows
+    }
+    assert by_mgr.get("manager#M8") == 80.0
+    by_wh = {
+        x["warehouse"]: x["amount"]
+        for x in returns_breakdown(by="warehouse", month_from="2025-02", month_to="2025-02").rows
+    }
+    assert by_wh.get("WB") == 80.0 and by_wh.get("WA") != 80.0

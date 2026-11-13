@@ -51,8 +51,23 @@ def _months(first: str, last: str) -> list[str]:
     return out
 
 
-def find_spikes(returns: Iterable[dict[str, Any]], revenue: dict[tuple[str, str], float]) -> list[Spike]:
-    """returns: {month, code, region, amount}; revenue: (срез, месяц) → выручка (срез ALL — вся компания)."""
+def _linear_z(x: float, hist: list[float]) -> float | None:
+    """Модифицированный z в линейной шкале (вся история, нули включены); None — кода в истории не было."""
+    med = statistics.median(hist)
+    mad = statistics.median(abs(h - med) for h in hist)
+    if mad > 0:
+        return MAD_K * (x - med) / mad
+    mean_ad = statistics.fmean(abs(h - med) for h in hist)
+    return MEANAD_K * (x - med) / mean_ad if mean_ad > 0 else None
+
+
+def find_spikes(
+    returns: Iterable[dict[str, Any]], revenue: dict[tuple[str, str], float], model: str = "log"
+) -> list[Spike]:
+    """returns: {month, code, region, amount}; revenue: (срез, месяц) → выручка (срез ALL — вся компания).
+
+    model: «log» — для ответа (меньше ложных); «linear» — чувствительная, для dq_report «кандидат, проверить» (D-62).
+    """
     amount: dict[tuple[str, str, str], float] = defaultdict(float)
     count: dict[tuple[str, str, str], int] = defaultdict(int)
     for r in returns:
@@ -76,6 +91,23 @@ def find_spikes(returns: Iterable[dict[str, Any]], revenue: dict[tuple[str, str]
             if i < MIN_HISTORY or x <= 0:
                 continue
             hist = [h for _m, h in rates[:i]]
+            if model == "linear":
+                z_lin = _linear_z(x, hist)
+                if z_lin is not None and z_lin < Z_THRESHOLD:
+                    continue
+                out.append(
+                    Spike(
+                        sl,
+                        code,
+                        month,
+                        round(by_month[month], 2),
+                        count[(sl, code, month)],
+                        x,
+                        statistics.median(hist),
+                        None if z_lin is None else round(z_lin, 1),
+                    )
+                )
+                continue
             positive = [math.log(h) for h in hist if h > 0]
             if not positive:
                 z: float | None = None  # кода в истории среза не было — «новый код»

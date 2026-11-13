@@ -93,7 +93,8 @@ CREATE TABLE products (
 );
 CREATE TABLE returns (
     return_id TEXT PRIMARY KEY, return_date TEXT, month TEXT, order_id TEXT, product_id INTEGER, qty REAL,
-    amount REAL, reason_code TEXT, comment TEXT, source TEXT
+    amount REAL, reason_code TEXT, comment TEXT, source TEXT,
+    region TEXT, client_id INTEGER, manager_code TEXT, warehouse TEXT, channel TEXT, category TEXT, matched TEXT
 );
 CREATE TABLE dq_findings (
     class TEXT, field TEXT, value TEXT, period TEXT, warehouse TEXT, source TEXT,
@@ -260,6 +261,22 @@ def _vocab_findings(findings: Findings, dicts: Dictionaries, products: Any, clie
                 value=raw,
                 note=f"похоже на: {hint}" if hint else "похожего в словаре нет",
             )
+
+
+def _return_slice(
+    r: dict[str, Any],
+    by_line: dict[tuple[str, Any], tuple[Any, ...]],
+    by_order: dict[str, tuple[Any, ...]],
+    products: dict[int, dict[str, Any]],
+) -> tuple[Any, ...]:
+    """Регион, клиент, менеджер, склад, канал — по строке того же товара в заказе (иначе по заказу); категория —
+    по товару возврата; matched — line / order / пусто (заказа нет в выгрузке)."""
+    key = (str(r.get("order_id")), r.get("product_id"))
+    matched: str | None = "line" if key in by_line else ("order" if key[0] in by_order else None)
+    attrs = by_line.get(key) or by_order.get(key[0]) or (None, None, None, None, None)
+    pid = r.get("product_id")
+    category = (products.get(int(pid)) or {}).get("category_norm") if pid is not None else None
+    return (*attrs, category, matched)
 
 
 def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> BuildReport:
@@ -553,37 +570,50 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
             )
         )
 
-    # Всплеск возвратов по коду причины (П-26, D-55): только находки; регион возврата — по его заказу
-    order_region: dict[str, str | None] = {}
+    # Срез возврата (07, п.6; D-61): строка продажи того же товара в том же заказе; нет такой — первая строка
+    # заказа. Один возврат — один срез: сумма возвратов по группам любого измерения = итог.
+    by_line: dict[tuple[str, Any], tuple[Any, ...]] = {}
+    by_order: dict[str, tuple[Any, ...]] = {}
+    for row in sorted(sales_rows, key=lambda x: (str(x[0]), x[1] or 0)):
+        attrs = (row[16], row[4], row[15], row[11], row[28])
+        by_line.setdefault((str(row[0]), row[5]), attrs)
+        by_order.setdefault(str(row[0]), attrs)
+
+    # Всплеск возвратов по коду причины (П-26, D-55): только находки; регион — срез возврата (D-61)
     rev: dict[tuple[str, str], float] = defaultdict(float)
     for row in sales_rows:
-        order_region.setdefault(str(row[0]), row[16])
         if row[14] and row[3]:
             rev[(ALL_SLICE, str(row[3]))] += float(row[9] or 0.0)
             if row[16]:
                 rev[(str(row[16]), str(row[3]))] += float(row[9] or 0.0)
-    for sp in find_spikes(
-        (
-            {
-                "month": (r["return_date"] or "")[:7] or None,
-                "code": str(r.get("reason_code") or "").strip() or "пусто",
-                "region": order_region.get(str(r.get("order_id"))),
-                "amount": r.get("amount"),
-            }
-            for r in returns.values()
-        ),
-        dict(rev),
-    ):
-        findings.add_many(
-            "returns_spike",
-            sp.count,
-            sp.amount,
-            field_name="returns.reason_code",
-            value=sp.code,
-            period=sp.month,
-            warehouse=sp.slice,
-            note=f"{sp.share:.6f}|{sp.norm:.6f}|{'' if sp.z is None else sp.z}",
-        )
+    spike_input = [
+        {
+            "month": (r["return_date"] or "")[:7] or None,
+            "code": str(r.get("reason_code") or "").strip() or "пусто",
+            "region": _return_slice(r, by_line, by_order, products)[0],
+            "amount": r.get("amount"),
+        }
+        for r in returns.values()
+    ]
+    # два уровня (решение человека, D-62): в ответ — логарифмическая модель; линейная (чувствительная) — только
+    # в dq_report «кандидат, проверить», если логарифмическая этот месяц не отметила
+    answer_level = find_spikes(spike_input, dict(rev))
+    seen = {(sp.slice, sp.code, sp.month) for sp in answer_level}
+    candidates = [
+        sp for sp in find_spikes(spike_input, dict(rev), "linear") if (sp.slice, sp.code, sp.month) not in seen
+    ]
+    for cls, spikes_found in (("returns_spike", answer_level), ("returns_spike_candidate", candidates)):
+        for sp in spikes_found:
+            findings.add_many(
+                cls,
+                sp.count,
+                sp.amount,
+                field_name="returns.reason_code",
+                value=sp.code,
+                period=sp.month,
+                warehouse=sp.slice,
+                note=f"{sp.share:.6f}|{sp.norm:.6f}|{'' if sp.z is None else sp.z}",
+            )
 
     # План (I-06): файлы плана рядом с выгрузкой; сумма в рублях, действующая версия ячейки — последняя
     plan_rows, plan_problems = find_plans(sources, dicts)
@@ -666,7 +696,7 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
             ],
         )
         db.executemany(
-            "INSERT INTO returns VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO returns VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 (
                     r["return_id"],
@@ -679,6 +709,7 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                     r.get("reason_code"),
                     r.get("comment"),
                     r["source"],
+                    *_return_slice(r, by_line, by_order, products),
                 )
                 for r in returns.values()
             ],
