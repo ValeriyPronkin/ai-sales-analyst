@@ -5,8 +5,9 @@
 
 Правила (S2):
 - даты приводятся к ISO; строки не в ISO — находка `date_format`, нераспознанные — `date_unparsed`;
-- дубли по ключу `(order_id, line_no)`: полные — `duplicate_exact`, одна строка остаётся;
-  разные строки с одним ключом — `duplicate_conflict`, остаётся строка из более позднего куска;
+- дубли по ключу `(order_id, line_no)` (I-01): полные — `duplicate_exact`, одна строка остаётся;
+  разные строки с одним ключом — `duplicate_conflict`, остаётся строка из более позднего куска (стык кусков, D-21);
+  находка — по дню (value — дата `ГГГГ-ММ-ДД`), складу и куску: где и когда, сколько строк и на какую сумму;
 - выручка по D-20: классы статусов из конфига, неизвестный статус — находка и не выручка;
 - регион продажи = регион клиента в CRM после словаря (D-9); клиента нет в CRM — `client_not_in_crm`,
   значение не из словаря — `unknown_value`; в обоих случаях регион продажи пустой («не определён»).
@@ -285,6 +286,7 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                         findings.add(
                             "duplicate_exact",
                             field_name="order_id,line_no",
+                            value=iso or "",
                             period=month,
                             warehouse=r["warehouse"],
                             source=name,
@@ -294,6 +296,7 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                     findings.add(
                         "duplicate_conflict",
                         field_name="order_id,line_no",
+                        value=iso or "",
                         period=month,
                         warehouse=r["warehouse"],
                         source=name,

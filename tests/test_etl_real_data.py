@@ -148,3 +148,19 @@ def test_o08_numbers_by_code(tmp_path: Path) -> None:
     ).fetchone()[0]
     conn.close()
     assert "Сеть Уют-5" in name and first["a_per_month"] == pytest.approx(260_000, rel=0.05)
+
+
+def test_duplicates_found_on_real_export(tmp_path: Path) -> None:
+    """I-01: дубли выгрузки — 705 строк, склад W02, 16–21.03.2026 на 2,55 млн (eval п.6); конфликтов ключа нет.
+
+    Детектор не знает ни склада, ни дат — тест сверяет его находку с эталоном.
+    """
+    out = tmp_path / "clean.db"
+    build([DEFAULT_SOURCE], out, load_dictionaries())
+    conn = sqlite3.connect(out)
+    found = conn.execute(
+        "SELECT class, MIN(value), MAX(value), GROUP_CONCAT(DISTINCT warehouse), SUM(rows), ROUND(SUM(amount)) "
+        "FROM dq_findings WHERE class LIKE 'duplicate%' GROUP BY class"
+    ).fetchall()
+    conn.close()
+    assert found == [("duplicate_exact", "2026-03-16", "2026-03-21", "W02", 705, 2551723.0)]
