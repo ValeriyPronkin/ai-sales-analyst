@@ -98,6 +98,7 @@ class Dictionaries:
     flags: dict[str, bool] = field(default_factory=dict)
     plan: PlanColumns | None = None
     caveat_min_share: float = 0.01  # П-9: порог оговорок в тексте ответа, доля итога среза
+    churn_window_months: int = 3  # П-21: «ушёл» — нет покупок столько месяцев (I-09: окно — параметр)
 
     def region(self, raw: Any) -> str | None:
         return _lookup(self.regions, raw)
@@ -141,7 +142,17 @@ def load_dictionaries(path: Path | None = None) -> Dictionaries:
         empty_is_revenue=bool(st["empty_is_revenue"]),
         **({"labels": {str(k): str(v) for k, v in st["labels"].items()}} if "labels" in st else {}),
     )
-    return Dictionaries(regions=regions, status=rules, categories=categories, channels=channels, flags=flags, plan=plan)
+    answer = raw.get("answer", {})
+    return Dictionaries(
+        regions=regions,
+        status=rules,
+        categories=categories,
+        channels=channels,
+        flags=flags,
+        plan=plan,
+        caveat_min_share=float(answer.get("caveat_min_share", 0.01)),
+        churn_window_months=int(answer.get("churn_window_months", 3)),
+    )
 
 
 def _synonyms(table: dict[str, list[str]], what: str) -> dict[str, str]:

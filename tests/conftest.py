@@ -81,3 +81,17 @@ def clean_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     build([make_source(tmp_path / "source.db")], out, DICTS)
     monkeypatch.setenv("KP_CLEAN_DB", str(out))
     return out
+
+
+@pytest.fixture
+def churn_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
+    """Окно «клиент ушёл» (П-21, D-56) — из копии конфига; синтетика короткая, окно задаёт тест."""
+    from kp_analyst.etl.normalize import DEFAULT_DICTIONARIES
+
+    def set_window(months: int) -> None:
+        text = DEFAULT_DICTIONARIES.read_text(encoding="utf-8")
+        cfg = tmp_path / f"dictionaries-{months}.toml"
+        cfg.write_text(text.replace("churn_window_months = 3", f"churn_window_months = {months}"), encoding="utf-8")
+        monkeypatch.setenv("KP_DICTIONARIES", str(cfg))
+
+    return set_window

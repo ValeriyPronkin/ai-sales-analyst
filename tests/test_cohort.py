@@ -23,6 +23,12 @@ def _row(order: str, month: str, client: int, amount: float, manager: str) -> tu
     return (order, 1, f"{month}-10", client, 10, 1.0, "шт", amount, amount, 0.0, "WX", 2, manager)
 
 
+@pytest.fixture(autouse=True)
+def _observed_window(churn_window) -> None:  # type: ignore[no-untyped-def]
+    """В синтетике после периода A — 2 месяца: «ушёл» = нет покупок за них (окно П-21 — 2 месяца)."""
+    churn_window(2)
+
+
 @pytest.fixture
 def db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """M1 уволен 2025-01-31. Его клиенты 11, 12, 13 в CRM так и остались за ним.
@@ -73,7 +79,13 @@ def cohort() -> dict[str, Any]:
 def test_cohort_lost_counts_any_manager(db: Path) -> None:
     """«Её клиенты ушли» — нет покупок ни через кого; перешедший к другому менеджеру не считается ушедшим."""
     r = compare(by="client", a_from="2025-01", a_to="2025-01", b_from="2025-02", b_to="2025-03", cohort=cohort(), db=db)
-    assert r.lost == {"count": 2, "of": 3, "a": 300, "a_per_month": 300}
+    assert {k: r.lost[k] for k in ("count", "of", "a", "a_per_month")} == {
+        "count": 2,
+        "of": 3,
+        "a": 300,
+        "a_per_month": 300,
+    }
+    assert (r.lost["no_purchase_in_b"], r.lost["window_months"]) == (2, 2)
     rows = {row["client"]: row for row in r.rows}
     assert rows["client#11"]["status"] == "" and rows["client#11"]["b_per_month"] == 150
     assert "client#14" not in rows  # не из когорты
@@ -174,3 +186,38 @@ def test_client_churn_with_manager_filter_is_cohort_by_code(db: Path, manager_di
         by="manager", a_from="2025-01", a_to="2025-01", b_from="2025-02", b_to="2025-03", filters={"manager": M1}
     )
     assert by_mgr.passport["cohort"] is None and by_mgr.b.total == 0
+
+
+def test_churn_window_pause_and_return(db: Path, churn_window) -> None:  # type: ignore[no-untyped-def]
+    """П-21 (D-56): нет покупок в B, но меньше окна до конца данных — «пауза», не отток; купил после B —
+    «вернулся». Клиенты 12, 13: последняя покупка — январь, данные — по март (2 месяца без покупок)."""
+    churn_window(3)
+    r = compare(by="client", a_from="2025-01", a_to="2025-01", b_from="2025-02", b_to="2025-03", cohort=cohort(), db=db)
+    assert (r.lost["count"], r.lost["no_purchase_in_b"], r.lost["paused_shorter_than_window"]) == (0, 2, 0 + 2)
+    back = compare(by="client", a_from="2025-01", a_to="2025-01", b_from="2025-02", b_to="2025-02", db=db)
+    rows = {row["client"]: row for row in back.rows}
+    assert rows["client#11"]["status"] == ""  # купил через M2 в феврале
+    churn_window(1)
+    gone = compare(
+        by="client", a_from="2025-01", a_to="2025-01", b_from="2025-02", b_to="2025-02", cohort=cohort(), db=db
+    )
+    st = {row["client"]: row["status"] for row in gone.rows}
+    assert st["client#12"] == "ушёл" and gone.lost["count"] == 2
+
+
+def test_churn_returned_after_b(db: Path, churn_window) -> None:  # type: ignore[no-untyped-def]
+    """Купил после периода B — «вернулся», не отток (П-21)."""
+    churn_window(1)
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO sales SELECT 'R-12', line_no, '2025-03-10', '2025-03', client_id, product_id, qty, unit, price, "
+        "amount, discount_pct, warehouse, status, status_class, in_revenue, manager_code, region, source, scale_note, "
+        "dup_dropped, dup_amount, dup_conflict, date_dmy, qty_norm, unit_norm, price_norm, discount_norm, category, "
+        "channel FROM sales WHERE client_id = 12"
+    )
+    conn.commit()
+    conn.close()
+    r = compare(by="client", a_from="2025-01", a_to="2025-01", b_from="2025-02", b_to="2025-02", cohort=cohort(), db=db)
+    st = {row["client"]: row["status"] for row in r.rows}
+    assert st["client#12"] == "вернулся" and st["client#13"] == "ушёл"
+    assert (r.lost["count"], r.lost["returned_after_b"]) == (1, 1)

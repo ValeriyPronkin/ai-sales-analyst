@@ -15,6 +15,12 @@ from kp_analyst.metrics.query import QueryError
 from test_agent import make_agent, scripted, text, tool_call
 
 
+@pytest.fixture(autouse=True)
+def _observed_window(churn_window) -> None:  # type: ignore[no-untyped-def]
+    """В синтетике после периода A — 1 месяц: «ушёл» = нет покупок за него (окно П-21 — 1 месяц)."""
+    churn_window(1)
+
+
 @pytest.fixture
 def db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """conftest-выгрузка + клиент 3 только в январе (ушёл) и клиент 4 только в феврале (новый)."""
@@ -50,7 +56,13 @@ def test_change_breakdown_lost_and_new(db: Path) -> None:
     assert rows["client#4"]["share_pct"] == 100.0
     assert rows["client#3"]["status"] == "ушёл" and rows["client#3"]["change_pct"] == -100
     assert rows["client#4"]["status"] == "новый" and rows["client#4"]["change_pct"] is None
-    assert r.lost == {"count": 1, "of": 3, "a": 400, "a_per_month": 400} and r.new["count"] == 1
+    assert {k: r.lost[k] for k in ("count", "of", "a", "a_per_month")} == {
+        "count": 1,
+        "of": 3,
+        "a": 400,
+        "a_per_month": 400,
+    }
+    assert r.new["count"] == 1
     assert sum(row["change"] for row in r.rows) == pytest.approx(r.change)
     assert sum(row["share_pct"] for row in r.rows if row["change_per_month"] < 0) == pytest.approx(100, abs=0.2)
 
