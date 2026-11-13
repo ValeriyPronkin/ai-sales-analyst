@@ -136,8 +136,14 @@ def test_plan_fact_versions_not_summed(plan_db: Path) -> None:
 def test_plan_fact_outcomes(plan_db: Path) -> None:
     no_fact = plan_fact(month_from="2025-03", month_to="2025-03")
     assert no_fact.outcome == "no_rows" and "Факта за 2025-03 ещё нет" in no_fact.caveats[0]
-    no_plan = plan_fact(month_from="2024-01", month_to="2024-12")
+    no_plan = plan_fact(month_from="2020-01", month_to="2020-12")  # ±3 года тоже без плана
     assert no_plan.outcome == "no_plan" and "план есть за 2025-01..2025-03" in no_plan.caveats[0]
+    # П-8: плана за 2024-01 нет — тот же месяц ближайшего года с планом и фактом, допущение от кода
+    alt = plan_fact(by=None, month_from="2024-01", month_to="2024-01")
+    assert alt.outcome == "ok" and (alt.plan, alt.fact) == (1400.0, 1500.0)
+    assert alt.assumption == (
+        "За 2024-01 плана нет (план есть за 2025-01..2025-03); считаю тот же период с планом: 2025-01."
+    )
     no_region = plan_fact(filters={"region": "Гамма"})
     assert no_region.outcome == "no_entity" and "Альфа" in no_region.caveats[0]
     part = plan_fact(month_from="2025-01", month_to="2025-03")

@@ -17,7 +17,7 @@ from typing import Any
 from kp_analyst.detectors.gaps import PREFIX as GAP_PREFIX
 from kp_analyst.detectors.scale import FIXED_PREFIX
 from kp_analyst.etl.build import DEFAULT_OUT, UNKNOWN_REGION
-from kp_analyst.etl.normalize import load_dictionaries
+from kp_analyst.etl.normalize import load_dictionaries, norm_key
 
 CLIENT_PREFIX = "client#"
 UNKNOWN_CATEGORY = "не определена"
@@ -45,6 +45,7 @@ DIMENSIONS: dict[str, str] = {
     "WHERE cl.client_id = s.client_id), '?')",
 }
 MANAGER_DIMS = ("manager", "crm_manager")
+CANON_DIMS = ("region", "warehouse", "category", "channel")  # мало значений — сверка без регистра
 FIRED_PREFIX = "Клиенты за уволенным менеджером"
 NOT_FOUND_PREFIX = "Не найдено в данных"
 
@@ -105,6 +106,7 @@ class QueryResult:
     rows: list[dict[str, Any]]
     passport: Passport
     clients: int = 0  # разных клиентов в срезе
+    orders: int = 0  # разных заказов в срезе (средний чек, П-14)
 
     def to_llm_payload(self) -> dict[str, Any]:
         """То, что уходит в LLM: агрегаты и паспорт. Строк данных здесь нет по построению."""
@@ -130,7 +132,8 @@ def _revenue_formula() -> str:
     included = lb["shipped"] + (f" и {lb['empty']}" if st.empty_is_revenue else "")
     return (
         f"Сумма продаж по заказам: {included}. Не входят: {lb['cancelled']} и {lb['test']}. "
-        "Повторяющиеся строки выгрузки исключены. Возвраты не вычитаются — их сумма показана отдельно."
+        "Повторяющиеся строки выгрузки исключены. Возвраты не вычитаются — их сумма показана отдельно. "
+        "Средний чек — выручка ÷ число заказов; на клиента — выручка ÷ число клиентов."
     )
 
 
@@ -208,8 +211,13 @@ def slice_where(
     missing: list[str] = []
     flt_where: list[str] = []  # фильтры среза без периода — для пропусков в данных (I-03)
     flt_params: list[Any] = []
-    for dim, values in flt.items():
+    for dim, values in list(flt.items()):
         expr = DIMENSIONS[dim]
+        if dim in CANON_DIMS:
+            # значение без учёта регистра и «ё» → как в данных («бакалея» = «Бакалея», П-22, D-58)
+            canon = {norm_key(str(r[0])): r[0] for r in conn.execute(f"SELECT DISTINCT {expr} FROM sales s")}
+            values = [canon.get(norm_key(v), v) for v in values]
+            flt[dim] = values
         known = {
             r[0]
             for r in conn.execute(
@@ -304,7 +312,8 @@ def query(
         group = f" GROUP BY {', '.join(DIMENSIONS[d] for d in by)}" if by else ""
         order = " ORDER BY month" if by == ["month"] else (" ORDER BY revenue DESC" if by else "")
         sql = (
-            f"SELECT {select}SUM(s.amount) AS revenue, COUNT(*) AS lines, COUNT(DISTINCT s.client_id) AS clients "
+            f"SELECT {select}SUM(s.amount) AS revenue, COUNT(*) AS lines, COUNT(DISTINCT s.client_id) AS clients, "
+            "COUNT(DISTINCT s.order_id) AS orders "
             f"FROM sales s WHERE {where_sql}{group}{order}"
         )
         cur = conn.execute(sql, params)
@@ -321,14 +330,24 @@ def query(
             other["lines"] = sum(int(g["lines"] or 0) for g in rest)
             other["groups_merged"] = len(rest)
             other["clients"] = None  # клиенты групп пересекаются — сумма была бы неверной
+            other["orders"] = None
             rows = [*rows, other]
         for r in rows:
             r["revenue"] = round(float(r["revenue"] or 0.0), 2)
+            # средний чек (П-14, D-58): выручка / число заказов; на клиента — выручка / число клиентов
+            if r.get("orders"):
+                r["avg_check"] = round(r["revenue"] / r["orders"], 2)
+            if r.get("clients"):
+                r["avg_per_client"] = round(r["revenue"] / r["clients"], 2)
         if by == ["month"]:
             _per_day(conn, where_sql, params, rows)
         caveats_pre: list[str] = []
-        clients = int(
-            conn.execute(f"SELECT COUNT(DISTINCT s.client_id) FROM sales s WHERE {where_sql}", params).fetchone()[0]
+        clients, orders = (
+            int(x)
+            for x in conn.execute(
+                f"SELECT COUNT(DISTINCT s.client_id), COUNT(DISTINCT s.order_id) FROM sales s WHERE {where_sql}",
+                params,
+            ).fetchone()
         )
         codes = {str(r.get(d)) for r in rows for d in by if d in MANAGER_DIMS}
         codes |= {v for d in MANAGER_DIMS for v in flt.get(d, [])}
@@ -422,7 +441,7 @@ def query(
             f"{returns['unmatched_count']} на {rub} ₽ — "
             "к какому региону, клиенту или складу они относятся, не известно; в сумму возвратов выше не вошли."
         )
-    return QueryResult(outcome, "revenue", "RUB", round(total, 2), lines, by, rows, passport, clients)
+    return QueryResult(outcome, "revenue", "RUB", round(total, 2), lines, by, rows, passport, clients, orders)
 
 
 def _caveats(

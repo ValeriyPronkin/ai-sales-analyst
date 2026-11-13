@@ -112,7 +112,8 @@ def test_answer_with_number_and_passport(tmp_path: Path, clean_db: Path) -> None
     assert "SELECT" not in sent  # SQL паспорта остаётся у человека
     (p,) = r.passports
     conn = sqlite3.connect(clean_db)
-    assert conn.execute(p["sql"], p["params"]).fetchone() == (1300, 2, 1)  # паспорт воспроизводит число и клиентов
+    # паспорт воспроизводит число, строки, клиентов и заказы (средний чек, П-14)
+    assert conn.execute(p["sql"], p["params"]).fetchone() == (1300, 2, 1, 2)
     conn.close()
     assert r.steps == 2 and r.cost_rub > 0
 

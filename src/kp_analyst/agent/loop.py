@@ -46,6 +46,8 @@ from kp_analyst.metrics.query import (
     DIMENSIONS,
     FIRED_PREFIX,
     NOT_FOUND_PREFIX,
+    OTHER_GROUP,
+    SPIKE_PREFIX,
     Cohort,
     QueryError,
     QueryResult,
@@ -279,8 +281,9 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 Не пиши, что оговорка «не влияет» на итог: по данным это не проверить.
 4. Клиентов и менеджеров называй псевдонимами как есть (client#…, manager#…). Род менеджера не известен — \
 строй фразы без рода: «manager#M1 — увольнение 2026-05-29», «у manager#M1 выручка 0», а не «уволен/уволена».
-5. Считаешь только то, что дают инструменты: выручку, её сравнение по периодам и срезам, возвраты, выполнение \
-плана, клиентов, менеджеров, возвраты в разрезе. Если вопрос о \
+5. Считаешь только то, что дают инструменты: выручку, её сравнение по периодам и срезам, средний чек (avg_check — \
+на заказ, avg_per_client — на клиента), возвраты, выполнение плана, клиентов, менеджеров, возвраты в \
+разрезе. Если вопрос о \
 другом показателе — сверься со списком «Что есть в выгрузке» ниже. Нужные поля там есть, а инструмента нет — \
 скажи «этот показатель я пока не считаю», назови поля выгрузки, из которых он считается, и что можешь посчитать \
 сейчас. «В данных нет» говори, только когда нужного поля в выгрузке действительно нет, и назови, чего не хватает. \
@@ -315,7 +318,9 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 «их» — это клиенты когорты. Если cohort нет, «её/его» относится к focus из контекста.
 14. План и его выполнение — только plan_fact; сам план с фактом не сопоставляй. Если в результате есть versions \
 (несколько версий плана) — назови, какую версию взял (effective) и почему, и одной строкой выполнение по другой \
-версии (pct_if_used). Версии не складывай. «Не выполнили» — группы с met = false. \
+версии (pct_if_used). Версии не складывай. «Не выполнили» — группы с met = false. Плана по менеджерам, \
+клиентам и каналам нет (только регионы и категории) — если вопрос связывает план и менеджеров, скажи это прямо, \
+а «просел» меряй к прошлому периоду и назови это. \
 15. «Сколько клиентов / активных клиентов» — count_clients. Однозначного числа нет: назови одно число с явным \
 определением, остальные определения — по строке, и проблемы данных из caveats и mismatch (разнобой признака, \
 дубли по ИНН, расхождение признака с покупками). \
@@ -323,7 +328,8 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 коды вне справочника (not_in_directory) — оговоркой, не в счёт работающих. \
 17. Возвраты в разрезе (по регионам, клиентам, менеджерам, причинам, категориям) — returns_breakdown; anomalies \
 называй всегда, даже если не спрашивали. Если вопрос просит показатель, которого в выгрузке нет (например, \
-претензии), — скажи прямо, что он отдельно не учитывается, и посчитай то, что есть.
+претензии), — скажи прямо, что он отдельно не учитывается, и посчитай то, что есть. Подкатегории, которой нет \
+(«фасованная крупа»), — возьми ближайшую категорию с допущением, назови трактовку и посчитай, а не переспрашивай.
 
 Регионы в данных: {regions}. Данные покрывают месяцы {coverage}.
 
@@ -499,6 +505,70 @@ class AskResult:
         return asdict(self)
 
 
+_RUB_IN_TEXT = re.compile(r"(\d[\d\u00a0 ]*(?:[.,]\d+)?)\s*₽")
+
+
+def major_caveats(caveats: list[str], total: float) -> list[str]:
+    """П-9 (D-53, D-58): в модель — оговорки дороже порога доли итога и обязательные; мелкие — только в паспорте
+    человеку («Считал так»). Сумма оговорки — наибольшее число с «₽» в её тексте; без суммы — оставляем."""
+    threshold = load_dictionaries().caveat_min_share * abs(total)
+    out = []
+    for c in caveats:
+        if c.startswith((*MUST_MENTION, NOT_FOUND_PREFIX, SPIKE_PREFIX)):
+            out.append(c)
+            continue
+        sums = [float(m.replace("\u00a0", "").replace(" ", "").replace(",", ".")) for m in _RUB_IN_TEXT.findall(c)]
+        if not sums or not total or max(sums) >= threshold:
+            out.append(c)
+    return out
+
+
+_PERIOD_WORDS = re.compile(
+    r"\b(?:19|20)\d{2}\b|(?<![а-яё])(?:прошл|позапрошл|прошедш|предыдущ|эт|текущ|следующ)\w*\s+(?:год|месяц|квартал)|"
+    r"(?<![а-яё])(?:январ|феврал|март|апрел|ма[йяе]|июн|июл|август|сентябр|октябр|ноябр|декабр)\w*|квартал",
+    re.IGNORECASE,
+)
+_TAIL_WORDS = re.compile(r"остальн|прочи[ехм]|ещё\s+\d|еще\s+\d", re.IGNORECASE)
+
+
+def tail_line(text: str, payloads: list[dict[str, Any]]) -> str | None:
+    """П-6 (D-58): ответ по разбивке должен сходиться с итогом. Группы, которых модель не назвала, — одной строкой
+    от кода: «Остальные: 3 группы на 92 тыс. ₽ (1,4 % итога), из них без менеджера 46 тыс. ₽»."""
+    if _TAIL_WORDS.search(text):
+        return None
+    main = next(
+        (p for p in reversed(payloads) if "tool" not in p and len(p.get("by") or []) == 1 and p.get("rows")), None
+    )
+    if not main or not main.get("total"):
+        return None
+    dim = main["by"][0]
+    rest = [r for r in main["rows"] if str(r.get(dim)) not in text or r.get(dim) == OTHER_GROUP]
+    if not rest:
+        return None
+    groups = sum(int(r.get("groups_merged") or 1) for r in rest)
+    amount = sum(float(r.get("revenue") or 0) for r in rest)
+    if amount <= 0:
+        return None
+    word = (
+        "группа"
+        if groups % 10 == 1 and groups % 100 != 11
+        else ("группы" if 2 <= groups % 10 <= 4 and not 12 <= groups % 100 <= 14 else "групп")
+    )
+    line = f"Остальные: {groups} {word} на {_rub_text(amount)} ₽ ({_pct_text(amount / main['total'])} % итога)"
+    nobody = sum(float(r.get("revenue") or 0) for r in rest if str(r.get(dim, "")).endswith("#?"))
+    if nobody:
+        line += f", из них без менеджера {_rub_text(nobody)} ₽"
+    return line + "."
+
+
+def _rub_text(v: float) -> str:
+    return f"{v:,.0f}".replace(",", " ")
+
+
+def _pct_text(share: float) -> str:
+    return f"{share * 100:.1f}".replace(".", ",")
+
+
 def tool_payload(result: QueryResult) -> dict[str, Any]:
     """Что уходит в LLM: агрегаты, доли и смысловая часть паспорта. SQL и хэши — только человеку."""
     rows = []
@@ -532,7 +602,7 @@ def tool_payload(result: QueryResult) -> dict[str, Any]:
         "filters": p.filters,
         "period": p.period,
         "data_coverage": p.data_coverage,
-        "caveats": p.caveats,
+        "caveats": major_caveats(p.caveats, result.total),
         **(
             {
                 "returns": {
@@ -546,6 +616,15 @@ def tool_payload(result: QueryResult) -> dict[str, Any]:
         ),
         "estimates": p.estimates,
         "clients": result.clients,
+        "orders": result.orders,
+        **(
+            {
+                "avg_check": round(result.total / result.orders, 2),
+                "avg_per_client": round(result.total / result.clients, 2) if result.clients else None,
+            }
+            if result.orders
+            else {}
+        ),
         "cohort": p.cohort,
         "managers": p.managers,
     }
@@ -865,7 +944,9 @@ def run_compare(arguments: str | dict[str, Any] | None) -> CompareResult:
 
 def compare_payload(r: CompareResult) -> dict[str, Any]:
     """Что уходит в LLM из сравнения: итоги периодов, изменение, разбивка, оговорки обоих периодов."""
-    caveats = list(dict.fromkeys([*r.a.passport.caveats, *r.b.passport.caveats]))
+    caveats = major_caveats(
+        list(dict.fromkeys([*r.a.passport.caveats, *r.b.passport.caveats])), max(r.a.total, r.b.total)
+    )
     if r.outcome == "no_entity":
         return {
             "tool": COMPARE_TOOL,
@@ -1143,6 +1224,24 @@ class Agent:
             messages.append({"role": "system", "content": context_message(ctx)})
         if mres.hint:
             messages.append({"role": "system", "content": mres.hint})
+        if (
+            ctx
+            and ctx.get("by")
+            and not ctx.get("compare")
+            and ctx.get("month_from")
+            and _PERIOD_WORDS.search(question)
+        ):
+            # уточнение меняет только период (П-7, D-58): оба периода и изменение, а не только новый
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "Это уточнение меняет только период. Покажи оба периода и изменение: compare_revenue "
+                        f"по {ctx['by'][0]} — период контекста {ctx['month_from']}..{ctx['month_to']} и новый период "
+                        "(раньше — A, позже — B), тот же срез."
+                    ),
+                }
+            )
         rel = relative_period(question, today_iso(), cov_from, cov_to)
         assumption = None if rel else month_from_context(question, (ctx or {}).get("month_from"), cov_from, cov_to)
         if rel:
@@ -1183,6 +1282,9 @@ class Agent:
                     continue
                 status = "unverified" if bad or issues else "ok"
                 answer = mark_unverified(last_text, bad) if bad else last_text
+                tail = tail_line(last_text, payloads)
+                if tail:
+                    answer = answer.rstrip() + "\n\n" + tail
                 result = AskResult(qid, status, answer, passports, [n.raw for n in bad], issues)
                 break
         except BudgetExceeded as exc:
@@ -1210,6 +1312,10 @@ class Agent:
             result.answer = with_understood_line(result.answer, line)
         said = rel or assumption
         absent = said.absent_line(data_last_date()) if said else None
+        plan_alt = next((p["assumption"] for p in payloads if p.get("assumption")), None)
+        if plan_alt and result.status in ("ok", "unverified"):
+            # плана за период вопроса нет — взят ближайший год с планом; допущение пишет код (П-8, D-58)
+            result.answer = plan_alt + "\n" + result.answer
         if absent and result.status in ("ok", "unverified"):
             # месяца нет в последнем году выгрузки — допущение о годе пишет код, первой строкой (O-11, D-47)
             result.answer = absent + "\n" + result.answer

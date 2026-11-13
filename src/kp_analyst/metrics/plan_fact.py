@@ -47,6 +47,7 @@ class PlanFactResult:
     caveats: list[str]
     filters: dict[str, list[str]]
     passport: dict[str, Any] = field(default_factory=dict)
+    assumption: str | None = None  # П-8: плана за период нет — взят тот же период ближайшего года с планом
 
     def payload(self) -> dict[str, Any]:
         """Что уходит в LLM. Комментарий версии — свободный текст из файла заказчика: только в паспорте человеку."""
@@ -80,7 +81,10 @@ def plan_fact(
     _check_month(month_from, "month_from")
     _check_month(month_to, "month_to")
     if by is not None and by not in PLAN_DIMS:
-        raise QueryError(f"план-факт по {by!r} не считается; есть: {', '.join(PLAN_DIMS)}")
+        raise QueryError(
+            f"плана в разрезе {by!r} нет: план задан только по регионам и категориям ({', '.join(PLAN_DIMS)}); "
+            "изменение по этому разрезу можно показать только к прошлому периоду"
+        )
     flt: dict[str, list[str]] = {}
     for dim, v in (filters or {}).items():
         if dim not in PLAN_DIMS:
@@ -129,11 +133,24 @@ def plan_fact(
             ]
             return empty
         if not months:
-            empty.caveats = [
+            note = (
                 f"Плана за {month_from or '…'}..{month_to or '…'} нет; план есть за "
                 f"{plan_coverage['month_from']}..{plan_coverage['month_to']}."
-            ]
-            return empty
+            )
+            alt = _nearest_year(conn, month_from, month_to, sales_cov) if month_from and month_to else None
+            if alt is None:
+                empty.caveats = [note]
+                return empty
+            conn.close()
+            res = plan_fact(filters=filters, by=by, month_from=alt[0], month_to=alt[1], db=path)
+            span = alt[0] if alt[0] == alt[1] else f"{alt[0]}..{alt[1]}"
+            asked = month_from if month_from == month_to else f"{month_from}..{month_to}"
+            res.assumption = (
+                f"За {asked} плана нет (план есть за {plan_coverage['month_from']}..{plan_coverage['month_to']}); "
+                f"считаю тот же период с планом: {span}."
+            )
+            res.caveats.insert(0, res.assumption)
+            return res
         fact_months = [m for m in months if sales_cov and m <= sales_cov]
         caveats: list[str] = []
         if len(fact_months) < len(months):
@@ -251,6 +268,18 @@ def plan_fact(
         flt,
         passport,
     )
+
+
+def _nearest_year(
+    conn: sqlite3.Connection, month_from: str, month_to: str, sales_cov: str | None
+) -> tuple[str, str] | None:
+    """Тот же период ±1…3 года, где есть и план, и факт; ближайший, при равенстве — позже (П-8, D-58)."""
+    for k in (1, -1, 2, -2, 3, -3):
+        a, b = f"{int(month_from[:4]) + k:04d}{month_from[4:]}", f"{int(month_to[:4]) + k:04d}{month_to[4:]}"
+        has_plan = conn.execute("SELECT 1 FROM plan WHERE month BETWEEN ? AND ? LIMIT 1", (a, b)).fetchone()
+        if has_plan and sales_cov and a <= sales_cov:
+            return a, b
+    return None
 
 
 def _span(a: str, b: str) -> int:
