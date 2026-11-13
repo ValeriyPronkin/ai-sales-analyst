@@ -1,0 +1,223 @@
+"""S4: guard «числа без данных» (D-8, D-29), агентный цикл на mock, POST /ask."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import sqlite3
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from conftest import CLIENT_NAME, RAW_ORDER_ID
+from kp_analyst.agent import Agent, extract_numbers, unverified_numbers
+from kp_analyst.agent.loop import TOOL_NAME
+from kp_analyst.agent.numbers import UNVERIFIED_MARK
+from kp_analyst.config import load_config
+from kp_analyst.llm import LLM, ChatResponse, Guard, MockProvider, Pseudonymizer, Usage
+from kp_analyst.llm.budget import MSK, Ledger
+from kp_analyst.llm.client import Journal
+
+# --- guard чисел -------------------------------------------------------------------------------
+
+SOURCES = [6378071.45, 892127777.81, 12.4, 705.0, 2550000.0]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Выручка Казани за 2025-03 — 6 378 071,45 ₽.",
+        "Около 6,38 млн ₽, всего за период 892,1 млн ₽.",
+        "6,378,071.45 руб.",
+        "Примерно 6 400 000 ₽.",
+        "Доля — 12,4 %, дублей 705 строк на 2,55 млн ₽.",
+        "За март 2025 года, по правилу D-20, у client#1234 и manager#M77; 01.03.2025; 3 месяца, топ-5.",
+    ],
+)
+def test_confirmed_numbers_pass(text: str) -> None:
+    assert unverified_numbers(text, SOURCES) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "bad"),
+    [
+        ("Выручка — 7 100 000 ₽.", "7 100 000"),
+        ("Рост на 15,3 % к прошлому месяцу.", "15,3 %"),
+        ("Около 6,5 млн ₽.", "6,5 млн"),
+        ("Средний чек 48 213 ₽.", "48 213"),
+    ],
+)
+def test_invented_numbers_flagged(text: str, bad: str) -> None:
+    found = unverified_numbers(text, SOURCES)
+    assert [n.raw for n in found] == [bad]
+
+
+def test_enumeration_is_not_one_number() -> None:
+    assert [n.candidates[0][0] for n in extract_numbers("статусы 1, 2, 3 и 705", skip_trivial=False)] == [
+        1,
+        2,
+        3,
+        705,
+    ]
+
+
+# --- агентный цикл -----------------------------------------------------------------------------
+
+Reply = Callable[[list[dict[str, Any]]], ChatResponse]
+
+
+def tool_call(args: dict[str, Any], name: str = TOOL_NAME) -> ChatResponse:
+    call = {"id": "c1", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+    return ChatResponse(None, tool_calls=[call], usage=Usage(100, 20), model="mock")
+
+
+def text(t: str) -> ChatResponse:
+    return ChatResponse(t, usage=Usage(100, 20), model="mock")
+
+
+def scripted(*replies: ChatResponse) -> Reply:
+    queue = list(replies)
+    return lambda _messages: queue.pop(0) if len(queue) > 1 else queue[0]
+
+
+def make_agent(tmp_path: Path, clean_db: Path, reply: Reply, **kw: Any) -> tuple[Agent, MockProvider]:
+    mock = MockProvider(reply)
+    llm = LLM(
+        load_config(),
+        provider_name="deepseek",  # цены настоящие, сеть — mock
+        provider=mock,
+        guard=Guard(Pseudonymizer.from_clean_db(clean_db)),
+        ledger=Ledger(tmp_path / "ledger.sqlite"),
+        journal=Journal(tmp_path / "journal.jsonl"),
+        now=lambda: dt.datetime(2026, 11, 12, 12, 0, tzinfo=MSK),
+    )
+    return Agent(llm, **kw), mock
+
+
+def test_answer_with_number_and_passport(tmp_path: Path, clean_db: Path) -> None:
+    agent, mock = make_agent(
+        tmp_path,
+        clean_db,
+        scripted(tool_call({"filters": {"region": "Альфа"}}), text("Выручка Альфы — 1 300 ₽, у client#1.")),
+    )
+    r = agent.ask("Какая выручка в Альфе?")
+    assert r.status == "ok" and r.unverified == []
+    assert "1 300 ₽" in r.answer
+    assert CLIENT_NAME in r.answer  # человеку — с настоящим именем
+    sent = json.dumps(mock.calls, ensure_ascii=False)
+    assert CLIENT_NAME not in sent and RAW_ORDER_ID not in sent  # в LLM — только псевдонимы и агрегаты
+    assert "SELECT" not in sent  # SQL паспорта остаётся у человека
+    (p,) = r.passports
+    conn = sqlite3.connect(clean_db)
+    assert conn.execute(p["sql"], p["params"]).fetchone() == (1300, 2)  # паспорт воспроизводит число
+    conn.close()
+    assert r.steps == 2 and r.cost_rub > 0
+
+
+def test_month_filter_becomes_period(tmp_path: Path, clean_db: Path) -> None:
+    agent, _ = make_agent(tmp_path, clean_db, scripted(tool_call({"filters": {"month": ["2025-02"]}}), text("500 ₽.")))
+    (p,) = agent.ask("Выручка за февраль?").passports
+    assert p["period"] == {"month_from": "2025-02", "month_to": "2025-02"} and p["total"] == 500
+
+
+def test_shares_come_from_tool(tmp_path: Path, clean_db: Path) -> None:
+    agent, mock = make_agent(
+        tmp_path, clean_db, scripted(tool_call({"by": ["region"]}), text("Альфа — 65 % выручки, Бета — 35 %."))
+    )
+    r = agent.ask("Доли регионов?")
+    assert r.status == "ok"
+    tool_msg = json.loads(next(m["content"] for m in mock.calls[-1] if m["role"] == "tool"))
+    assert [row["share_pct"] for row in tool_msg["rows"]] == [65.0, 35.0]
+
+
+def test_invented_number_retried_then_fixed(tmp_path: Path, clean_db: Path) -> None:
+    agent, mock = make_agent(
+        tmp_path,
+        clean_db,
+        scripted(tool_call({}), text("Выручка 2 000 ₽, рост 17 %."), text("Выручка 2 000 ₽.")),
+    )
+    r = agent.ask("Выручка?")
+    assert r.status == "ok" and r.answer == "Выручка 2 000 ₽."
+    assert "17 %" in mock.calls[-1][-1]["content"]  # модели сказали, какое число не подтверждено
+
+
+def test_invented_number_marked_after_retry(tmp_path: Path, clean_db: Path) -> None:
+    agent, _ = make_agent(tmp_path, clean_db, scripted(tool_call({}), text("Выручка 2 000 ₽, рост 17 %.")))
+    r = agent.ask("Выручка?")
+    assert r.status == "unverified" and r.unverified == ["17 %"]
+    assert f"17 %{UNVERIFIED_MARK}" in r.answer
+
+
+def test_number_without_any_tool_call_is_flagged(tmp_path: Path, clean_db: Path) -> None:
+    agent, _ = make_agent(tmp_path, clean_db, scripted(text("Выручка примерно 5 000 000 ₽.")))
+    assert agent.ask("Выручка?").status == "unverified"
+
+
+def test_tool_errors_go_back_to_model(tmp_path: Path, clean_db: Path) -> None:
+    agent, mock = make_agent(
+        tmp_path,
+        clean_db,
+        scripted(tool_call({"by": ["client_name"]}), tool_call({}, name="run_sql"), text("Не получилось.")),
+    )
+    r = agent.ask("Выручка по именам клиентов?")
+    assert r.status == "ok" and r.passports == []
+    tool_msgs = [json.loads(m["content"]) for m in mock.calls[-1] if m["role"] == "tool"]
+    assert "неизвестное измерение" in tool_msgs[0]["error"] and "run_sql" in tool_msgs[1]["error"]
+
+
+def test_no_entity_outcome_reaches_model(tmp_path: Path, clean_db: Path) -> None:
+    agent, mock = make_agent(
+        tmp_path, clean_db, scripted(tool_call({"filters": {"region": "Омега"}}), text("Региона Омега нет."))
+    )
+    agent.ask("Выручка в Омеге?")
+    tool_msg = json.loads(next(m["content"] for m in mock.calls[-1] if m["role"] == "tool"))
+    assert tool_msg["outcome"] == "no_entity"
+
+
+def test_step_limit_gives_no_answer(tmp_path: Path, clean_db: Path) -> None:
+    agent, mock = make_agent(tmp_path, clean_db, scripted(tool_call({})), max_steps=3)
+    r = agent.ask("Выручка?")
+    assert r.status == "no_answer" and len(mock.calls) == 3
+    assert "Не досчитано" in r.answer and len(r.passports) == 3
+
+
+def test_deadline_stops_loop(tmp_path: Path, clean_db: Path) -> None:
+    ticks = iter(range(0, 1000, 50))
+    agent, mock = make_agent(tmp_path, clean_db, scripted(tool_call({})), clock=lambda: float(next(ticks)))
+    r = agent.ask("Выручка?")
+    assert r.status == "no_answer" and len(mock.calls) <= 3
+
+
+def test_budget_refusal_is_an_answer(tmp_path: Path, clean_db: Path) -> None:
+    agent, mock = make_agent(tmp_path, clean_db, scripted(text("x")))
+    agent.llm.ledger.record(dt.datetime(2026, 11, 12, 9, 0, tzinfo=MSK), "q-limit", "deepseek", "m", 4.9999)
+    r = agent.ask("Выручка?", question_id="q-limit")
+    assert r.status == "budget" and "лимит" in r.answer and mock.calls == []
+
+
+# --- POST /ask ---------------------------------------------------------------------------------
+
+
+def test_ask_endpoint_on_mock(tmp_path: Path, clean_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import kp_analyst.llm.client as client_mod
+    from kp_analyst.app import app
+
+    monkeypatch.setenv("KP_PROVIDER", "mock")
+    monkeypatch.setattr(client_mod, "BUILD_DIR", tmp_path)
+    resp = TestClient(app).post("/ask", json={"question": "Какая выручка?"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok" and "2 000,00 ₽" in body["answer"]
+    assert body["passports"][0]["total"] == 2000 and body["model"] == "mock"
+    assert (tmp_path / "journal.jsonl").exists()
+
+
+def test_ask_without_data_is_503(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kp_analyst.app import app
+
+    monkeypatch.setenv("KP_CLEAN_DB", str(tmp_path / "missing.db"))
+    assert TestClient(app).post("/ask", json={"question": "?"}).status_code == 503
+    assert TestClient(app).post("/ask", json={"question": ""}).status_code == 422

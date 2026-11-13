@@ -7,11 +7,14 @@ services:
       # Ключи берутся из .env (docker compose читает его сам); в образ не попадают.
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       GIGACHAT_CREDENTIALS: ${GIGACHAT_CREDENTIALS:-}
+      # mock — ответы без сети и без расходов (смоук); пусто — провайдер по умолчанию из конфига.
+      KP_PROVIDER: ${KP_PROVIDER:-}
     volumes:
-      # Данные заказчика — только чтение (CONSTRAINTS). Понадобятся с S2.
+      # Данные заказчика — только чтение (CONSTRAINTS). clean.db собирается при старте внутри контейнера.
       - ./task/data:/data/source:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      start_period: 60s
       interval: 10s
       timeout: 3s
       retries: 3

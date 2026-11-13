@@ -3,15 +3,17 @@
 Отвечает на вопросы о продажах обычным языком: число, объяснение, источник. Работает с данными только на чтение.
 Состояние работы — `STATUS.md`, решения и их причины — `DECISIONS.md`.
 
-> Сейчас готов шаг S1 (шаблон репозитория): сервис поднимается и отвечает на `/health`. Ответы на вопросы — с S4.
+> Готово S1–S4: выгрузка собирается в `build/clean.db`, `POST /ask` отвечает на вопросы о выручке с паспортом
+> каждого числа. Интерфейс — в S5.
 
 ## Запуск
 
 Нужны: Python 3.11+, [uv](https://docs.astral.sh/uv/), `make`. Для запуска в контейнере — Docker с Compose v2.
 
 ```sh
-cp .env.example .env      # вписать ключи; без ключей сервис тоже поднимется
-make run                  # http://localhost:8000/health
+cp .env.example .env      # вписать ключи; без ключа — KP_PROVIDER=mock
+make build                # собрать build/clean.db из task/data/ (источник только читается)
+make run                  # http://localhost:8000
 ```
 
 Или в контейнере:
@@ -20,12 +22,24 @@ make run                  # http://localhost:8000/health
 docker compose up --build
 ```
 
+Контейнер при старте сам собирает `clean.db` из `task/data/sales.db` (монтируется только на чтение, ~5 с).
+Нет выгрузки — сервис поднимется, но `/ask` ответит 503. Без ключа и расходов: `KP_PROVIDER=mock docker compose up --build`.
+
 Проверка, что всё работает:
 
 ```sh
 curl http://localhost:8000/health
-# {"status":"ok","version":"0.1.0","provider":"deepseek","model":"deepseek-chat","llm_key_present":true}
+# {"status":"ok",...,"llm_key_present":true,"data_ready":true}
+
+curl -X POST http://localhost:8000/ask -H 'content-type: application/json' \
+  -d '{"question":"Какая выручка в Казани за март 2025?"}'
 ```
+
+Ответ `/ask`: `answer` (текст для человека), `status` (`ok`, `unverified` — есть число без подтверждения,
+`no_answer` — не уложились в 120 с или 6 шагов, `budget` — лимит расходов, `error`), `passports` — паспорт
+каждого числа (формула, фильтры, период, SQL с параметрами, выгрузка, оговорки), `cost_rub`, `seconds`.
+Числа в ответе сверяются с результатами запросов к данным (D-8, D-29); в модель уходят только агрегаты,
+клиенты и менеджеры — под псевдонимами.
 
 ## Модели и расходы
 
@@ -41,7 +55,7 @@ curl http://localhost:8000/health
 | Команда | Что делает |
 |---|---|
 | `make check` | линт, типы, тесты, сверка заглушек и `THIRD_PARTY.md`, gitleaks |
-| `make smoke` | собрать образ, поднять, проверить `/health` |
+| `make smoke` | собрать образ, поднять, проверить `/health`; если данные есть — `/ask` на mock |
 | `make hooks` | поставить pre-commit хук с gitleaks |
 
 ## Ограничения
