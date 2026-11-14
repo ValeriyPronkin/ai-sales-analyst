@@ -57,6 +57,21 @@ def ask(req: AskRequest) -> dict[str, Any]:
         raise HTTPException(422, f"контекст не принят: {exc}") from exc
 
 
+@app.get("/summary")
+def summary(week: str | None = None, refresh: bool = False) -> dict[str, Any]:
+    """Сводка недели (I-16): week — любой день недели (ГГГГ-ММ-ДД), по умолчанию — последняя неделя данных."""
+    if not clean_db_path().exists():
+        raise HTTPException(503, "нет данных: сначала `make build`")
+    from kp_analyst.metrics.query import QueryError
+    from kp_analyst.summary.build import build_summary
+
+    try:
+        r = build_summary(week, provider=provider_name(), refresh=refresh)
+    except QueryError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {k: v for k, v in r.items() if k != "facts"}
+
+
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
     """Одна страница: поле вопроса, ответ, «Считал так», цена и время (D-23: без обязательных настроек)."""

@@ -23,6 +23,7 @@ from kp_analyst.metrics.query import (
     _check_month,
     _connect,
     clean_db_path,
+    dates_to_months,
     manager_info,
     spike_notes,
 )
@@ -82,9 +83,12 @@ def returns_breakdown(
     month_to: str | None = None,
     limit: int = 20,
     db: Path | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> ReturnsResult:
     _check_month(month_from, "month_from")
     _check_month(month_to, "month_to")
+    month_from, month_to = dates_to_months(date_from, date_to, month_from, month_to)
     if by is not None and by not in RETURN_DIMS:
         raise QueryError(f"возвраты по {by!r} не считаются; есть: {', '.join(RETURN_DIMS)}")
     flt: dict[str, list[str]] = {}
@@ -97,6 +101,12 @@ def returns_breakdown(
     try:
         base = "FROM returns r"
         period_w, period_p = [], []
+        if date_from:  # по дате возврата (I-16)
+            period_w.append("r.return_date >= ?")
+            period_p.append(date_from)
+        if date_to:
+            period_w.append("r.return_date <= ?")
+            period_p.append(date_to)
         if month_from:
             period_w.append("r.month >= ?")
             period_p.append(month_from)
@@ -117,7 +127,7 @@ def returns_breakdown(
                 "no_entity",
                 by,
                 flt,
-                {"month_from": month_from, "month_to": month_to},
+                _period(month_from, month_to, date_from, date_to),
                 0.0,
                 0,
                 0.0,
@@ -135,6 +145,12 @@ def returns_breakdown(
         ).fetchone()
         # выручка того же среза (кроме причины — у выручки её нет) и периода
         s_where, s_params = ["s.in_revenue = 1"], []
+        if date_from:
+            s_where.append("s.order_date >= ?")
+            s_params.append(date_from)
+        if date_to:
+            s_where.append("s.order_date <= ?")
+            s_params.append(date_to)
         if month_from:
             s_where.append("s.month >= ?")
             s_params.append(month_from)
@@ -243,7 +259,7 @@ def returns_breakdown(
         "formula": FORMULA,
         "filters": flt,
         "by": [by] if by else [],
-        "period": {"month_from": month_from, "month_to": month_to},
+        "period": _period(month_from, month_to, date_from, date_to),
         "total": round(float(amount), 2),
         "caveats": caveats + anomalies,
         "outcome": "ok" if count else "no_rows",
@@ -252,7 +268,7 @@ def returns_breakdown(
         "ok" if count else "no_rows",
         by,
         flt,
-        {"month_from": month_from, "month_to": month_to},
+        _period(month_from, month_to, date_from, date_to),
         round(float(amount), 2),
         int(count),
         round(revenue, 2),
@@ -264,6 +280,15 @@ def returns_breakdown(
         passport,
         managers,
     )
+
+
+def _period(mf: str | None, mt: str | None, df: str | None, dt_: str | None) -> dict[str, str | None]:
+    out: dict[str, str | None] = {"month_from": mf, "month_to": mt}
+    if df:
+        out["date_from"] = df
+    if dt_:
+        out["date_to"] = dt_
+    return out
 
 
 def _shift(ym: str, n: int) -> str:

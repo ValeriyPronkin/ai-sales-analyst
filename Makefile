@@ -1,4 +1,4 @@
-.PHONY: setup install run build eval check lint types test stubs third-party secrets hooks smoke
+.PHONY: setup install run build eval summary check lint types test stubs third-party secrets hooks smoke
 
 PORT ?= 8000
 
@@ -17,6 +17,11 @@ build: install
 ## Отчёт — build/eval/latest.json. Один кейс: make eval ONLY=O-01
 eval: install
 	uv run $(if $(wildcard .env),--env-file .env,) python -m kp_analyst.evaluation $(if $(ONLY),--only $(ONLY),)
+
+## Сводка недели для коммерческого директора (I-16). Неделя — любой её день: make summary WEEK=2026-10-25;
+## без WEEK — последняя неделя данных. Без модели: make summary NO_LLM=1. Готовая сводка берётся из build/summary/.
+summary: install
+	uv run $(if $(wildcard .env),--env-file .env,) python -m kp_analyst.summary $(if $(WEEK),--week $(WEEK),) $(if $(NO_LLM),--no-llm,)
 
 ## Всё, что проверяет CI, кроме смоука в Docker
 check: lint types test stubs third-party secrets

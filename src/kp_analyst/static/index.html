@@ -66,6 +66,11 @@
   pre { background: var(--code); padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12.5px;
         white-space: pre-wrap; }
   .wait { color: var(--muted); }
+  .weekly { display: flex; gap: 6px; align-items: center; }
+  .weekly input { font: inherit; font-size: 13px; color: var(--text); background: var(--card);
+                  border: 1px solid var(--line); border-radius: 8px; padding: 3px 6px; }
+  #weekly { padding: 4px 10px; font-size: 13px; }
+  .pp .ask-chat { padding: 2px 8px; font-size: 12px; font-weight: 400; margin-left: 6px; }
   @media (max-width: 560px) { form { flex-direction: column; } button[type=submit] { padding: 12px; } }
 </style>
 </head>
@@ -86,7 +91,10 @@
       <textarea id="question" placeholder="Например: сколько Самара наторговала в марте? Потом: «А по Казани?»" required></textarea>
       <button type="submit" id="send">Спросить</button>
     </form>
-    <div class="convo"><span id="ctx">Новый разговор</span><button type="button" id="reset">Новый разговор</button></div>
+    <div class="convo"><span id="ctx">Новый разговор</span>
+      <span class="weekly"><input type="date" id="week" title="любой день недели; пусто — последняя неделя данных">
+      <button type="button" id="weekly">Сводка недели</button>
+      <button type="button" id="reset">Новый разговор</button></span></div>
   </div>
 </main>
 <script>
@@ -142,6 +150,8 @@ function filtersText(f) {
   return parts.length ? parts.join("; ") : "нет";
 }
 function periodText(p) {
+  const d = (x) => x ? `${x.slice(8, 10)}.${x.slice(5, 7)}.${x.slice(0, 4)}` : "…";
+  if (p && (p.date_from || p.date_to)) return `${d(p.date_from || (p.month_from + "-01"))} — ${d(p.date_to)}`;
   if (!p || (!p.month_from && !p.month_to)) return "весь период данных";
   return p.month_from === p.month_to ? p.month_from : `${p.month_from || "…"} — ${p.month_to || "…"}`;
 }
@@ -159,10 +169,10 @@ function renderPassport(p, n) {
     <dt>Формула</dt><dd>${esc(p.formula)}</dd>
     <dt>Фильтры</dt><dd>${esc(filtersText(p.filters))}</dd>
     <dt>Период</dt><dd>${esc(periodText(p.period))}; в данных ${esc(periodText(p.data_coverage))}</dd>
-    <dt>Строк</dt><dd>${Number(p.lines).toLocaleString("ru-RU")}${p.groups > 1 ? `, групп ${p.groups}` : ""}</dd>
-    <dt>Возвраты</dt><dd>${returnsText(p.returns)}</dd>
+    ${p.lines === undefined ? "" : `<dt>Строк</dt><dd>${Number(p.lines).toLocaleString("ru-RU")}${p.groups > 1 ? `, групп ${p.groups}` : ""}</dd>`}
+    ${p.returns === undefined ? "" : `<dt>Возвраты</dt><dd>${returnsText(p.returns)}</dd>`}
     <dt>Оговорки</dt><dd>${caveats}</dd>
-    <dt>Источник</dt><dd>${esc(p.source?.db)}, собрана ${esc(p.source?.built_at)}; выгрузка: ${exports}</dd>
+    ${p.source ? `<dt>Источник</dt><dd>${esc(p.source?.db)}, собрана ${esc(p.source?.built_at)}; выгрузка: ${exports}</dd>` : ""}
     <dt>SQL</dt><dd><pre>${esc(p.sql)}\n-- параметры: ${esc(JSON.stringify(p.params))}</pre></dd>
   </dl></div>`;
 }
@@ -181,6 +191,46 @@ function renderResult(card, question, r) {
   card.innerHTML = `<div class="q">${esc(question)}</div>${badge}<div class="answer">${renderAnswer(r.answer)}</div>
     <div class="meta">${esc(r.model)} · ${Number(r.seconds).toLocaleString("ru-RU")} с · ${cost} ₽ · шагов: ${r.steps}</div>${trace}${pass}`;
 }
+
+async function weekly() {
+  const week = $("week").value;
+  const card = document.createElement("div");
+  card.className = "card";
+  $("results").append(card);
+  showContext();
+  card.scrollIntoView({behavior: "smooth", block: "start"});
+  const title = "Сводка недели" + (week ? ` (${week.split("-").reverse().join(".")})` : "");
+  const started = Date.now();
+  const tick = () => { card.innerHTML = `<div class="q">${esc(title)}</div><div class="wait">Собираю… ${Math.round((Date.now() - started) / 1000)} с</div>`; };
+  tick();
+  const timer = setInterval(tick, 1000);
+  $("weekly").disabled = true;
+  try {
+    const resp = await fetch("/summary" + (week ? `?week=${encodeURIComponent(week)}` : ""));
+    const r = await resp.json();
+    clearInterval(timer);
+    if (!resp.ok) {
+      card.innerHTML = `<div class="q">${esc(title)}</div><div class="badge bad">${esc(typeof r.detail === "string" ? r.detail : "ошибка " + resp.status)}</div>`;
+      return;
+    }
+    const pass = (r.passports || []).map((x, i) =>
+      `<div class="pp"><b>${esc(x.title)}</b><button type="button" class="ask-chat" data-q="${esc(x.question)}">спросить в чате</button>` +
+      `<div class="meta">${esc(x.question)}</div>${renderPassport(x.passport, i + 1)}</div>`).join("");
+    const cost = Number(r.cost_rub).toLocaleString("ru-RU", {maximumFractionDigits: 4});
+    card.innerHTML = `<div class="answer">${renderAnswer(r.markdown)}</div>
+      <div class="meta">${esc(r.model || "без модели")} · ${Number(r.seconds).toLocaleString("ru-RU")} с${r.cached ? " (готовая)" : ""} · ${cost} ₽</div>
+      <details><summary>Считал так (${(r.passports || []).length})</summary>${pass}</details>`;
+  } catch (e) {
+    clearInterval(timer);
+    card.innerHTML = `<div class="q">${esc(title)}</div><div class="badge bad">Сервис не ответил: ${esc(e.message)}</div>`;
+  } finally {
+    $("weekly").disabled = false;
+  }
+}
+$("weekly").addEventListener("click", weekly);
+$("results").addEventListener("click", (e) => {
+  if (e.target.classList.contains("ask-chat")) { context = null; ask(e.target.dataset.q); }
+});
 
 // Контекст разговора — как понят прошлый вопрос (understood). В модель уходит только он, не переписка (D-32).
 let context = null;

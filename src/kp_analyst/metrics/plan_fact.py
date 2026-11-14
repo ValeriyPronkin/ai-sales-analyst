@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import calendar
+import datetime as dt
 import sqlite3
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -17,6 +19,7 @@ from kp_analyst.etl.plan import version_key
 from kp_analyst.metrics.query import (
     NOT_FOUND_PREFIX,
     QueryError,
+    _check_date,
     _check_month,
     _connect,
     clean_db_path,
@@ -29,6 +32,11 @@ FORMULA = (
     "есть план. План — из файла плана, сумма переведена в рубли по единице из заголовка файла; если у месяца "
     "несколько версий плана, действует последняя по номеру версии, остальные показаны отдельно (versions). "
     "Версии не складываются."
+)
+FORECAST_FORMULA = (
+    "План к дате: факт с 1-го числа месяца по дату (последний день данных, если он раньше) против плана всего месяца. "
+    "Прогноз при текущем темпе = факт к дате ÷ прошедшие календарные дни × дней в месяце; «успеваем» — прогноз не "
+    "ниже плана."
 )
 
 
@@ -77,7 +85,11 @@ def plan_fact(
     month_from: str | None = None,
     month_to: str | None = None,
     db: Path | None = None,
+    date_to: str | None = None,
 ) -> PlanFactResult:
+    _check_date(date_to, "date_to")
+    if date_to:  # план месяца к дате (I-16): месяц — тот, в который попадает дата
+        month_from = month_to = date_to[:7]
     _check_month(month_from, "month_from")
     _check_month(month_to, "month_to")
     if by is not None and by not in PLAN_DIMS:
@@ -110,6 +122,7 @@ def plan_fact(
         }
         missing = [f"{d}={v}" for d, vals in flt.items() for v in vals if v not in known[d]]
         sales_cov = conn.execute("SELECT MAX(month) FROM sales").fetchone()[0]
+        last_day = conn.execute("SELECT MAX(order_date) FROM sales").fetchone()[0]
         empty = PlanFactResult(
             "no_plan",
             by,
@@ -190,6 +203,7 @@ def plan_fact(
         )
 
     fact_filters = dict(flt)
+    to_date = min(date_to, last_day) if date_to and last_day else date_to
     fact = query(
         "revenue",
         filters=fact_filters or None,
@@ -198,6 +212,8 @@ def plan_fact(
         month_to=months[-1],
         limit=50,
         db=path,
+        date_from=f"{months[0]}-01" if to_date else None,
+        date_to=to_date,
     )
     if len(months) != _span(months[0], months[-1]):
         caveats.append(f"План есть не за все месяцы периода; сравниваются {', '.join(months)}.")
@@ -224,6 +240,20 @@ def plan_fact(
                 "met": (f >= p) if p else None,
             }
         )
+    if to_date:
+        day = dt.date.fromisoformat(to_date)
+        elapsed, days = day.day, calendar.monthrange(day.year, day.month)[1]
+        for r in rows:
+            fc, pl = float(r["fact"] or 0.0) / elapsed * days, float(r["plan"] or 0.0)
+            r.update(
+                days_elapsed=elapsed,
+                days_in_month=days,
+                forecast=round(fc, 2),
+                forecast_pct=_pct(fc, pl),
+                on_track=(fc >= pl) if pl else None,
+            )
+        if date_to and to_date != date_to:
+            caveats.insert(0, f"Данные по {day.strftime('%d.%m.%Y')}: факт к дате — за {elapsed} дн. из {days}.")
     rows.sort(key=lambda r: (r["pct"] is None, r["pct"] if r["pct"] is not None else 0))
     total_plan = round(sum(float(v or 0) for v in plan_rows.values()), 2)
     total_fact = round(fact.total, 2)
@@ -235,10 +265,10 @@ def plan_fact(
         v["pct_if_used"] = _pct(total_fact, alt)
     passport = {
         "metric": "plan_fact",
-        "formula": FORMULA,
+        "formula": FORMULA + (" " + FORECAST_FORMULA if to_date else ""),
         "filters": flt,
         "by": [by] if by else [],
-        "period": {"month_from": months[0], "month_to": months[-1]},
+        "period": {"month_from": months[0], "month_to": months[-1], **({"date_to": to_date} if to_date else {})},
         "data_coverage": fact.passport.data_coverage,
         "plan_coverage": plan_coverage,
         "total": total_fact,
