@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import sqlite3
@@ -164,6 +165,30 @@ def _check_month(value: str | None, name: str) -> None:
         raise QueryError(f"{name}: месяц в формате ГГГГ-ММ, а не {value!r}")
 
 
+def _check_date(value: str | None, name: str) -> None:
+    if value is None:
+        return
+    try:
+        ok = len(value) == 10 and dt.date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        ok = False
+    if not ok:
+        raise QueryError(f"{name}: дата в формате ГГГГ-ММ-ДД, а не {value!r}")
+
+
+def dates_to_months(
+    date_from: str | None, date_to: str | None, month_from: str | None, month_to: str | None
+) -> tuple[str | None, str | None]:
+    """Период по датам (I-30, I-16) → месяцы, в которые он попадает: по ним работают индекс и месячные оговорки."""
+    _check_date(date_from, "date_from")
+    _check_date(date_to, "date_to")
+    if date_from and date_to and date_from > date_to:
+        raise QueryError(f"date_from {date_from} позже date_to {date_to}")
+    mf = max(filter(None, [month_from, date_from[:7] if date_from else None]), default=None)
+    mt = min(filter(None, [month_to, date_to[:7] if date_to else None]), default=None)
+    return mf, mt
+
+
 @dataclass
 class Slice:
     """Условия среза над `sales s`: выручка, период, фильтры. Одни и те же у всех инструментов."""
@@ -209,9 +234,17 @@ def slice_where(
     month_from: str | None,
     month_to: str | None,
     cohort: Cohort | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> Slice:
     where = ["s.in_revenue = 1"]
     params: list[Any] = []
+    if date_from:  # по дате заказа (I-30): неделя, месяц к дате
+        where.append("s.order_date >= ?")
+        params.append(date_from)
+    if date_to:
+        where.append("s.order_date <= ?")
+        params.append(date_to)
     if month_from:
         where.append("s.month >= ?")
         params.append(month_from)
@@ -317,6 +350,8 @@ def query(
     limit: int = 20,
     db: Path | None = None,
     cohort: Cohort | dict[str, Any] | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> QueryResult:
     if metric != "revenue":
         raise QueryError(f"неизвестная метрика: {metric}; есть: revenue")
@@ -326,13 +361,14 @@ def query(
             raise QueryError(f"неизвестное измерение: {dim}; есть: {', '.join(DIMENSIONS)}")
     _check_month(month_from, "month_from")
     _check_month(month_to, "month_to")
+    month_from, month_to = dates_to_months(date_from, date_to, month_from, month_to)
     limit = max(1, min(int(limit), MAX_LIMIT))
     flt = _normalize_filters(filters)
     coh = cohort if isinstance(cohort, Cohort) or cohort is None else Cohort.parse(cohort)
 
     conn = _connect(db or clean_db_path())
     try:
-        sl = slice_where(conn, flt, month_from, month_to, coh)
+        sl = slice_where(conn, flt, month_from, month_to, coh, date_from, date_to)
         where_sql, params, missing = sl.where_sql, sl.params, sl.missing
         flt_where, flt_params = sl.flt_where, sl.flt_params
 
@@ -408,10 +444,14 @@ def query(
         caveats, estimates = _gap_notes(conn, flt_where, flt_params, month_from, month_to)
         caveats = caveats_pre + caveats
         caveats += _caveats(conn, where_sql, params, month_from, month_to, cov_min, cov_max, total, flt)
+        last_day = conn.execute("SELECT MAX(order_date) FROM sales").fetchone()[0]
+        if date_to and last_day and date_to > last_day:
+            d = dt.date.fromisoformat(last_day).strftime("%d.%m.%Y")
+            caveats.append(f"Данные заканчиваются {d}; дни после не учтены — период неполный.")
         region_one = flt["region"][0] if len(flt.get("region", [])) == 1 else None
         if not flt or set(flt) <= {"region", "month"}:
             caveats += spike_notes(conn, region_one, month_from, month_to, load_dictionaries().caveat_min_share)
-        returns = _returns(conn, flt, month_from, month_to)
+        returns = _returns(conn, flt, month_from, month_to, date_from, date_to)
         if total > 0 and returns["amount"]:
             # доля возвратов к выручке того же среза и периода — считает код (I-09, D-49)
             returns["pct_of_revenue"] = round(returns["amount"] / total * 100, 2)
@@ -445,7 +485,12 @@ def query(
         metric="revenue",
         formula=_revenue_formula(),
         filters=flt,
-        period={"month_from": month_from, "month_to": month_to},
+        period={
+            "month_from": month_from,
+            "month_to": month_to,
+            **({"date_from": date_from} if date_from else {}),
+            **({"date_to": date_to} if date_to else {}),
+        },
         data_coverage={"month_from": cov_min, "month_to": cov_max},
         lines=lines,
         groups=len(groups),
@@ -564,7 +609,12 @@ def _slice_dq(conn: sqlite3.Connection, where_sql: str, params: list[Any], by_re
 
 
 def _returns(
-    conn: sqlite3.Connection, flt: dict[str, list[str]], month_from: str | None, month_to: str | None
+    conn: sqlite3.Connection,
+    flt: dict[str, list[str]],
+    month_from: str | None,
+    month_to: str | None,
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> dict[str, Any]:
     """Возвраты в том же срезе, по дате возврата (D-20: отдельной строкой).
 
@@ -572,6 +622,12 @@ def _returns(
     """
     # Срез возврата — по строке того же товара в заказе (D-61): один возврат — одна группа любого измерения
     where, params = ["1 = 1"], []
+    if date_from:
+        where.append("r.return_date >= ?")
+        params.append(date_from)
+    if date_to:
+        where.append("r.return_date <= ?")
+        params.append(date_to)
     if month_from:
         where.append("r.month >= ?")
         params.append(month_from)

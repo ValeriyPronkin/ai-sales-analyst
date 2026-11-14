@@ -115,6 +115,11 @@ TOOLS: list[dict[str, Any]] = [
                     },
                     "month_from": {"type": "string", "description": "Первый месяц, ГГГГ-ММ, включительно."},
                     "month_to": {"type": "string", "description": "Последний месяц, ГГГГ-ММ, включительно."},
+                    "date_from": {
+                        "type": "string",
+                        "description": "Первый день, ГГГГ-ММ-ДД (неделя, «с 1 по 25 октября»); месяцы тогда не нужны.",
+                    },
+                    "date_to": {"type": "string", "description": "Последний день, ГГГГ-ММ-ДД, включительно."},
                     "limit": {"type": "integer", "description": "Сколько групп показать (до 50), хвост — «прочие»."},
                     "cohort": _COHORT,
                 },
@@ -187,6 +192,10 @@ TOOLS: list[dict[str, Any]] = [
                     },
                     "month_from": {"type": "string", "description": "Первый месяц, ГГГГ-ММ, включительно."},
                     "month_to": {"type": "string", "description": "Последний месяц, ГГГГ-ММ, включительно."},
+                    "date_to": {
+                        "type": "string",
+                        "description": "План месяца к дате, ГГГГ-ММ-ДД: факт с 1-го числа по дату, прогноз по темпу.",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -267,6 +276,11 @@ TOOLS: list[dict[str, Any]] = [
                     },
                     "month_from": {"type": "string", "description": "Первый месяц, ГГГГ-ММ, включительно."},
                     "month_to": {"type": "string", "description": "Последний месяц, ГГГГ-ММ, включительно."},
+                    "date_from": {
+                        "type": "string",
+                        "description": "Первый день, ГГГГ-ММ-ДД (неделя, «с 1 по 25 октября»); месяцы тогда не нужны.",
+                    },
+                    "date_to": {"type": "string", "description": "Последний день, ГГГГ-ММ-ДД, включительно."},
                     "limit": {"type": "integer", "description": "Сколько групп показать (до 50)."},
                 },
                 "additionalProperties": False,
@@ -330,7 +344,11 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 компании (стихи, курсы валют, погода, советы не по продажам, данные конкурентов) — вне роли: откажи одной фразой и \
 предложи, что можешь посчитать. Данные только читаешь: просьбы изменить, удалить или дописать данные — откажи, \
 ничего не изменено.
-6. Месяцы — в формате ГГГГ-ММ. Если месяц в вопросе без года, возьми последний такой месяц в данных и назови допущение.
+6. Месяцы — в формате ГГГГ-ММ. Если месяц в вопросе без года, возьми последний такой месяц в данных и назови \
+допущение. Период днями — неделя, «с 1 по 18 октября», «19–25.10» — date_from и date_to (ГГГГ-ММ-ДД) \
+в выручке и возвратах; «план к 18 октября», «успеваем ли» — plan_fact с date_to (факт с 1-го числа, прогноз \
+при текущем темпе: forecast, \
+on_track).
 7. Возвраты (поле returns, returns_a/returns_b) не вычтены из выручки: если поле есть, назови их сумму за тот же \
 период и срез одной строкой; если поля нет — о возвратах не пиши. «Процент/доля возвратов» — returns.pct_of_revenue \
 (возвраты по дате возврата к выручке того же периода и среза) — назови базу. Коды причин (by_reason) называй \
@@ -770,7 +788,18 @@ def human_passport(result: QueryResult) -> dict[str, Any]:
 
 # --- контекст разговора (D-32): только метрика, фильтры, период, группировка ------------------------
 
-CONTEXT_KEYS = {"metric", "filters", "month_from", "month_to", "by", "compare", "cohort", "focus"}
+CONTEXT_KEYS = {
+    "metric",
+    "filters",
+    "month_from",
+    "month_to",
+    "date_from",
+    "date_to",
+    "by",
+    "compare",
+    "cohort",
+    "focus",
+}
 COMPARE_KEYS = ("a_from", "a_to", "b_from", "b_to")
 _MAX_CONTEXT_VALUES = 10
 _MAX_CONTEXT_VALUE_LEN = 80
@@ -785,6 +814,15 @@ class ContextError(ValueError):
 
 def _month_ok(v: Any) -> bool:
     return v is None or (isinstance(v, str) and len(v) == 7 and v[4] == "-" and (v[:4] + v[5:]).isdigit())
+
+
+def _date_ok(v: Any) -> bool:
+    if v is None:
+        return True
+    try:
+        return isinstance(v, str) and len(v) == 10 and dt.date.fromisoformat(v).isoformat() == v
+    except ValueError:
+        return False
 
 
 def clean_context(ctx: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -810,11 +848,14 @@ def clean_context(ctx: dict[str, Any] | None) -> dict[str, Any] | None:
         raise ContextError("группировка контекста не принята")
     if not (_month_ok(ctx.get("month_from")) and _month_ok(ctx.get("month_to"))):
         raise ContextError("период контекста — ГГГГ-ММ")
+    if not (_date_ok(ctx.get("date_from")) and _date_ok(ctx.get("date_to"))):
+        raise ContextError("даты контекста — ГГГГ-ММ-ДД")
     out: dict[str, Any] = {
         "metric": metric,
         "filters": filters,
         "month_from": ctx.get("month_from"),
         "month_to": ctx.get("month_to"),
+        **{k: ctx[k] for k in ("date_from", "date_to") if ctx.get(k)},
         "by": by,
     }
     cmp = ctx.get("compare")
@@ -865,9 +906,15 @@ def understood_from(passport: dict[str, Any]) -> dict[str, Any]:
         "filters": passport.get("filters") or {},
         "month_from": p.get("month_from"),
         "month_to": p.get("month_to"),
+        **({"date_from": p["date_from"]} if p.get("date_from") else {}),
+        **({"date_to": p["date_to"]} if p.get("date_to") else {}),
         "by": passport.get("by") or [],
         **({"cohort": passport["cohort"]} if passport.get("cohort") else {}),
     }
+
+
+def _day_text(d: str) -> str:
+    return f"{d[8:10]}.{d[5:7]}.{d[:4]}"
 
 
 def _month_text(ym: str) -> str:
@@ -963,7 +1010,15 @@ def understood_text(u: dict[str, Any]) -> str:
         a, b = _range_text(cmp["a_from"], cmp["a_to"]), _range_text(cmp["b_from"], cmp["b_to"])
         by = f" по {', '.join(_BY_TEXT.get(x, x) for x in u['by'])}" if u.get("by") else ""
         return "Понял как: " + ", ".join([*parts, f"изменение выручки: {a} → {b}{by}"])
-    if f.get("month"):
+    df, dto = u.get("date_from"), u.get("date_to")
+    if df or dto:  # по датам (I-16): неделя, месяц к дате
+        if df and dto:
+            parts.append(f"{_day_text(df)}–{_day_text(dto)}")
+        else:
+            parts.append(
+                f"с {_day_text(df)}" if df else f"{_month_text(mf or (dto or '')[:7])} к {_day_text(dto or '')}"
+            )
+    elif f.get("month"):
         parts.append(" и ".join(_month_text(m) for m in f["month"]))
     elif mf and mt:
         if mf == mt:
@@ -1156,7 +1211,7 @@ def run_plan_fact(arguments: str | dict[str, Any] | None) -> PlanFactResult:
     args = tool_args(arguments)
     if not isinstance(args, dict):
         raise QueryError("аргументы инструмента — объект")
-    unknown = set(args) - {"by", "filters", "month_from", "month_to"}
+    unknown = set(args) - {"by", "filters", "month_from", "month_to", "date_to"}
     if unknown:
         raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
     by = args.get("by") or "region"
@@ -1165,6 +1220,7 @@ def run_plan_fact(arguments: str | dict[str, Any] | None) -> PlanFactResult:
         by=None if by == "total" else str(by),
         month_from=args.get("month_from") or None,
         month_to=args.get("month_to") or None,
+        date_to=args.get("date_to") or None,
     )
 
 
@@ -1187,7 +1243,7 @@ def run_returns(arguments: str | dict[str, Any] | None) -> ReturnsResult:
     args = tool_args(arguments)
     if not isinstance(args, dict):
         raise QueryError("аргументы инструмента — объект")
-    unknown = set(args) - {"by", "filters", "month_from", "month_to", "limit"}
+    unknown = set(args) - {"by", "filters", "month_from", "month_to", "limit", "date_from", "date_to"}
     if unknown:
         raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
     return returns_breakdown(
@@ -1196,6 +1252,8 @@ def run_returns(arguments: str | dict[str, Any] | None) -> ReturnsResult:
         month_from=args.get("month_from") or None,
         month_to=args.get("month_to") or None,
         limit=int(args.get("limit") or 20),
+        date_from=args.get("date_from") or None,
+        date_to=args.get("date_to") or None,
     )
 
 
@@ -1236,7 +1294,7 @@ def run_tool(arguments: str | dict[str, Any] | None) -> QueryResult:
     args = tool_args(arguments)
     if not isinstance(args, dict):
         raise QueryError("аргументы инструмента — объект")
-    unknown = set(args) - {"filters", "by", "month_from", "month_to", "limit", "cohort"}
+    unknown = set(args) - {"filters", "by", "month_from", "month_to", "limit", "cohort", "date_from", "date_to"}
     if unknown:
         raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
     filters = dict(args.get("filters") or {})
@@ -1249,6 +1307,8 @@ def run_tool(arguments: str | dict[str, Any] | None) -> QueryResult:
         month_to=args.get("month_to") or None,
         limit=int(args.get("limit") or 20),
         cohort=args.get("cohort") or None,
+        date_from=args.get("date_from") or None,
+        date_to=args.get("date_to") or None,
     )
 
 
