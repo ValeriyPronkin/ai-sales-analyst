@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import os
 import tomllib
@@ -56,6 +57,8 @@ class Limits:
     per_night_rub: float
     night_start_msk: dt.time
     night_end_msk: dt.time
+    # только из окружения, разово (#10): потолок на один процесс (прогон eval), в конфиг не пишется
+    per_run_rub: float | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +159,11 @@ def load_config(path: Path | None = None) -> Config:
         night_start_msk=_time(_require(lim, "night_start_msk", "limits"), "limits.night_start_msk"),
         night_end_msk=_time(_require(lim, "night_end_msk", "limits"), "limits.night_end_msk"),
     )
+    # разовое переопределение без правки конфига (#10, D-68): KP_LIMIT_PER_QUESTION_RUB, KP_LIMIT_RUN_RUB
+    if os.environ.get("KP_LIMIT_PER_QUESTION_RUB"):
+        limits = dataclasses.replace(limits, per_question_rub=float(os.environ["KP_LIMIT_PER_QUESTION_RUB"]))
+    if os.environ.get("KP_LIMIT_RUN_RUB"):
+        limits = dataclasses.replace(limits, per_run_rub=float(os.environ["KP_LIMIT_RUN_RUB"]))
     if not 0 < limits.per_question_rub <= limits.per_day_rub:
         raise ConfigError("limits: лимит на вопрос должен быть > 0 и не больше суточного")
     if limits.per_night_rub > limits.per_day_rub:

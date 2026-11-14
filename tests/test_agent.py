@@ -193,7 +193,9 @@ def test_invented_number_marked_after_retry(tmp_path: Path, clean_db: Path) -> N
 
 def test_number_without_any_tool_call_is_flagged(tmp_path: Path, clean_db: Path) -> None:
     agent, _ = make_agent(tmp_path, clean_db, scripted(text("Выручка примерно 5 000 000 ₽.")))
-    assert agent.ask("Выручка?").status == "unverified"
+    r = agent.ask("Выручка?")
+    # I-13: было «unverified» с пометкой; ответ о данных без расчёта теперь не показывается вовсе
+    assert r.status == "no_answer" and "5 000 000" not in r.answer
 
 
 def test_tool_errors_go_back_to_model(tmp_path: Path, clean_db: Path) -> None:
@@ -562,6 +564,15 @@ def test_quarter_with_year_or_absent_line() -> None:
     assert q3 is not None and q3.absent_line("2026-10-31") is None
     assert "Год не указан — считаю 2026-07..2026-09" in q3.hint()
     assert missing_years("Год не указан — считаю 2026-07..2026-09: 1,47 %.", q3) == ["2025-07..2025-09"]
+
+
+def test_year_after_month_before_dash_is_a_date() -> None:
+    """I-13: «февраль 2026 — 26,05 млн ₽» — год не берёт «млн» у следующего числа (было «2026 [не подтверждено]»)."""
+    assert (
+        unverified_numbers("февраль 2026 — 26,05 млн ₽; в марте 2025 – 30,71 млн ₽", [26_050_000.0, 30_710_000.0]) == []
+    )
+    # без месяца правило диапазона прежнее
+    assert unverified_numbers("1,17 → 0,79 млн ₽", [1_170_000.0, 790_000.0]) == []
 
 
 def test_range_number_takes_next_unit() -> None:
