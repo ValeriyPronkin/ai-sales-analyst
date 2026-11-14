@@ -27,6 +27,21 @@ MONTHS_GEN = [
     "ноября",
     "декабря",
 ]
+MONTHS_PREP = [
+    "",
+    "январе",
+    "феврале",
+    "марте",
+    "апреле",
+    "мае",
+    "июне",
+    "июле",
+    "августе",
+    "сентябре",
+    "октябре",
+    "ноябре",
+    "декабре",
+]
 MONTHS_NOM = [
     "",
     "январь",
@@ -85,6 +100,26 @@ def fired_text(f: Facts, x: dict[str, Any]) -> str:
     )
 
 
+def reason_text(info: dict[str, Any] | None, code: str | None = None) -> str:
+    """«R07 «возврат по договорённости» — новый код, впервые 05.10.2026» (расшифровка — из выгрузки, если она есть)."""
+    info = info or {}
+    code = info.get("code") or code or "?"
+    out = code + (f" «{info['label']}»" if info.get("label") else "")
+    if info.get("new") and info.get("first_date"):
+        out += f" — новый код, впервые {day(info['first_date'], True)}"
+    return out
+
+
+def known_cause_action(info: dict[str, Any] | None) -> str | None:
+    """Причина в данных уже есть — действие из неё, а не «выяснить причину» (задание 10, п.2)."""
+    if not info or not info.get("label"):
+        return None
+    return (
+        f"проверить по накладным, кто и на каких условиях согласовал «{info['label']}» ({info['code']}), и "
+        "пересчитать выполнение плана периода отгрузки"
+    )
+
+
 # --- три главных пункта ---------------------------------------------------------------------------------------
 
 
@@ -96,7 +131,10 @@ def candidates(f: Facts) -> list[dict[str, Any]]:
     month = int(plan["month"][5:7])
     fired_by_region = {x["region"]: x for x in f.clients["fired"]}
     for r in plan["rows"]:
-        late = r["on_track"] is False if not plan["closed"] else (r["pct"] or 0) < 100
+        if r.get("prior_check") and r["region"] not in affected:
+            out.append(_prior_item(f, r))
+            continue  # тот же филиал — одна история: план периода отгрузки и этот месяц за вычетом возвратов
+        late = r["on_track"] is False if not plan["closed"] else (r["pct_net"] or 0) < 100
         if r["region"] in affected or not late or not r["plan"]:
             continue
         gap = float(r["plan"]) - float(r["forecast"])
@@ -117,12 +155,13 @@ def candidates(f: Facts) -> list[dict[str, Any]]:
                 "kind": "plan_risk",
                 "key": f"plan:{r['region']}",
                 "numbers": {"gap": round(gap, 2)},
-                "entities": {r["region"]} | ({fired["manager"]} if fired else set()),
+                "entities": {f"region:{r['region']}"} | ({fired["manager"]} if fired else set()),
                 "money": gap,
                 "urgent": not plan["closed"],
                 "what": f"{r['region']} — план {MONTHS_GEN[month]} {done}",
                 "how_much": (
-                    f"{pct(r['pct'], False)} плана к {day(plan['date_to'])}"
+                    f"{pct(r['pct_net'], False)} плана к {day(plan['date_to'])} за вычетом возвратов"
+                    + (f" (по отгрузкам {pct(r['pct'], False)})" if r["returns_big"] else "")
                     + ("" if plan["closed"] else f", прогноз {pct(r['forecast_pct'], False)}")
                     + f", не хватает {rub(gap)}"
                 ),
@@ -136,7 +175,11 @@ def candidates(f: Facts) -> list[dict[str, Any]]:
             }
         )
     ret = f.returns
-    if ret["spike"] and ret.get("by_reason"):
+    # всплеск, который уже объяснён пунктом «под вопросом план периода отгрузки», — не второй пункт (задание 10)
+    prior_codes = {
+        ((r.get("prior_check") or {}).get("detail") or {}).get("reason", {}).get("code") for r in plan["rows"]
+    }
+    if ret["spike"] and ret.get("by_reason") and ret["by_reason"][0]["reason"] not in prior_codes:
         top = ret["by_reason"][0]
         sh = ret.get("shipments") or {}
         cl = (ret.get("by_client") or [{}])[0]
@@ -154,7 +197,8 @@ def candidates(f: Facts) -> list[dict[str, Any]]:
                     f"{pct(ret['norm_pct'], False)}; на {top['reason']} — {pct(top['share_pct'], False)}"
                 ),
                 "why": (
-                    f"возвращают отгрузки {day(sh['order_from'])}–{day(sh['order_to'], True)}; больше всего — "
+                    f"код {reason_text(top.get('info'), top['reason'])}; возвращают отгрузки "
+                    f"{day(sh['order_from'])}–{day(sh['order_to'], True)}; больше всего — "
                     f"{cl.get('client')} ({cl.get('region')}, {rub(cl.get('amount') or 0)})"
                 )
                 if sh.get("order_from") and cl.get("client")
@@ -163,7 +207,8 @@ def candidates(f: Facts) -> list[dict[str, Any]]:
                 "who": f"финансовому контролёру и менеджеру {cl.get('manager')}"
                 if cl.get("manager")
                 else "финансовому контролёру",
-                "do": f"сверить отгрузки и причину {top['reason']} с клиентом, решить по партии",
+                "do": known_cause_action(top.get("info"))
+                or f"сверить отгрузки и причину {top['reason']} с клиентом, решить по партии",
             }
         )
     # резко упавшие клиенты — по менеджеру: одна история, а не три пункта
@@ -176,6 +221,8 @@ def candidates(f: Facts) -> list[dict[str, Any]]:
         after = sum(float(x["after"]) for x in xs)
         returned = sum(float(x.get("returned") or 0) for x in xs)
         reasons = sorted({str(x.get("returned_reason")) for x in xs if x.get("returned_reason")})
+        info = next((x.get("returned_info") for x in xs if x.get("returned_info")), None)
+        by_returns = returned >= 0.5 * (sum(float(x["before"]) for x in xs) - sum(float(x["after"]) for x in xs))
         who = ", ".join(x["client"] for x in xs)
         n = len(xs)
         out.append(
@@ -194,18 +241,18 @@ def candidates(f: Facts) -> list[dict[str, Any]]:
                 ),
                 "how_much": f"{rub(after)} за 28 дней против {rub(before)} до этого ({who})",
                 "why": (
-                    f"до этого были крупные отгрузки, затем возвраты {rub(returned)} по причине {', '.join(reasons)}"
+                    f"до этого были крупные отгрузки, затем возвраты {rub(returned)} по причине "
+                    + (reason_text(info) if info and len(reasons) == 1 else ", ".join(reasons))
                 )
-                if returned >= 0.5 * (before - after)
+                if by_returns
                 else None,
                 "hypothesis": "перенос закупок к другому поставщику или разовый крупный заказ раньше; "
                 "проверить: заказы клиентов за 2 месяца",
-                "who": f"менеджеру {mgr}",
-                "do": "выяснить у клиентов причину"
-                + (
-                    ", вместе с финансовым контролёром — что с возвращённой партией"
-                    if returned >= 0.5 * (before - after)
-                    else ""
+                "who": f"финансовому контролёру и менеджеру {mgr}" if by_returns else f"менеджеру {mgr}",
+                "do": (known_cause_action(info) if by_returns else None)
+                or (
+                    "выяснить у клиентов причину"
+                    + (", вместе с финансовым контролёром — что с возвращённой партией" if by_returns else "")
                 ),
             }
         )
@@ -250,6 +297,42 @@ def candidates(f: Facts) -> list[dict[str, Any]]:
     return out
 
 
+def _prior_item(f: Facts, r: dict[str, Any]) -> dict[str, Any]:
+    """Возвраты этого месяца к отгрузкам прошлого периода: под вопросом выполнение плана того периода (задание 10)."""
+    pc = r["prior_check"]
+    d = pc.get("detail") or {}
+    month_now = MONTHS_NOM[int(f.plan["month"][5:7])]
+    pm = pc["month_from"]
+    prior_name = MONTHS_GEN[int(pm[5:7])] if pc["month_from"] == pc["month_to"] else f"{pm}–{pc['month_to']}"
+    top = (d.get("clients") or [{}])[0]
+    info = d.get("reason") or {}
+    ship = f"отгрузок {day(d['ship_from'])}–{day(d['ship_to'], True)}" if d.get("ship_from") else "прошлых отгрузок"
+    return {
+        "kind": "plan_returns",
+        "key": f"prior:{r['region']}",
+        "numbers": {"returns_prior": r["returns_prior"]},
+        "entities": {
+            f"region:{r['region']}",
+            *(str(c.get("client")) for c in d.get("clients", [])),
+            *(str(c.get("manager")) for c in d.get("clients", [])),
+        },
+        "money": float(r["returns_prior"]),
+        "urgent": True,
+        "what": f"{r['region']} — под вопросом выполнение плана {prior_name}",
+        "how_much": (
+            f"в {MONTHS_PREP[int(f.plan['month'][5:7])]} вернули {rub(r['returns_prior'])} {ship}: план {prior_name} — "
+            f"{pct(pc['pct'], False)} по отгрузкам, без вернувшихся — {pct(pc['pct_net_shipments'], False)}; "
+            f"{month_now} — {pct(r['pct'], False)} по отгрузкам, за вычетом возвратов — {pct(r['pct_net'], False)}"
+        ),
+        "why": f"возвраты по коду {reason_text(info)}"
+        + (f"; больше всего — {top.get('client')} ({rub(top.get('amount') or 0)})" if top.get("client") else ""),
+        "hypothesis": None,
+        "who": f"финансовому контролёру и руководителю филиала {r['region']}",
+        "do": known_cause_action(info)
+        or f"разобрать эти возвраты по накладным и пересчитать выполнение плана {prior_name}",
+    }
+
+
 def select_top(f: Facts, n: int = 3, urgent_factor: float = 1.5) -> list[dict[str, Any]]:
     """Детерминированно: деньги в месяц × срочность; клиент или менеджер не повторяется в двух пунктах."""
     cands = candidates(f)
@@ -259,7 +342,7 @@ def select_top(f: Facts, n: int = 3, urgent_factor: float = 1.5) -> list[dict[st
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for c in cands:
-        ents = {e for e in c["entities"] if e and e != "None" and "#" in e}
+        ents = {e for e in c["entities"] if e and e != "None" and ("#" in e or e.startswith("region:"))}
         if c["money"] <= 0 or ents & seen:
             continue
         out.append(c)
@@ -304,19 +387,32 @@ def render(f: Facts, items: list[str]) -> str:
     plan = f.plan
     lines.append("")
     lines.append(f"**План {MONTHS_GEN[int(plan['month'][5:7])]} к {day(plan['date_to'])}**")
-    lines.append("| Филиал | Факт | План месяца | % | Прогноз | К прошлому году |")
-    lines.append("|---|---|---|---|---|---|")
+    lines.append(
+        "| Филиал | Отгружено | Возвраты | План месяца | Выполнение за вычетом возвратов | Итог | К прошлому году |"
+    )
+    lines.append("|---|---|---|---|---|---|---|")
     for r in plan["rows"]:
         if plan["closed"]:
-            fc = "выполнен" if (r["pct"] or 0) >= 100 else "не выполнен"
+            fc = "выполнен" if r["met"] else "не выполнен"
+            if r["met_shipped"] and not r["met"]:
+                fc += f": по отгрузкам {pct(r['pct'], False)}, но возвраты {rub(r['returns'])}"
+            elif r["met"] and r["returns_big"]:
+                fc += f", но возвраты — {pct(r['returns_pct_of_fact'], False)} отгрузок"
         else:
             fc = ("успеваем" if r["on_track"] else "не успеваем") + f" ({pct(r['forecast_pct'], False)})"
+            if r["returns_big"]:
+                fc += f"; возвраты — {pct(r['returns_pct_of_fact'], False)} отгрузок"
+        if r.get("prior_check"):
+            fc += f"; под вопросом план {MONTHS_GEN[int(r['prior_check']['month_from'][5:7])]}"
         note = " · план занижен? вопрос к финансам" if r["suspicious"] else ""
         lines.append(
-            f"| {r['region']} | {rub(r['fact'])} | {rub(r['plan'])} | {pct(r['pct'], False)} | {fc}{note} | "
-            f"{pct(r['ya_pct'])} |"
+            f"| {r['region']} | {rub(r['fact'])} | {rub(r['returns'])} | {rub(r['plan'])} | "
+            f"{pct(r['pct_net'], False)} | {fc}{note} | {pct(r['ya_pct'])} |"
         )
-    lines.append(f"| **Всего** | {rub(plan['fact'])} | {rub(plan['plan'])} | {pct(plan['pct'], False)} | | |")
+    lines.append(
+        f"| **Всего** | {rub(plan['fact'])} | {rub(plan['returns'])} | {rub(plan['plan'])} | "
+        f"{pct(plan['pct_net'], False)} | | |"
+    )
     lines.append("")
     lines.append("**Главное**")
     for i, t in enumerate(items, 1):
@@ -330,10 +426,21 @@ def render(f: Facts, items: list[str]) -> str:
     )
     dims = {"region": "", "category": "категория ", "channel": "канал "}
     for r in ch["rows"]:
-        lines.append(
+        line = (
             f"- {dims[r['dim']]}{r['group']}: {rub(r['cur'])}, {pct(r['prev_pct'])} к прошлой неделе "
             f"({rub(r['prev_diff'])}), {pct(r['ya_pct'])} к году"
         )
+        chk = r.get("check")
+        if chk:
+            whs = ", ".join(chk["warehouses"])
+            if chk["load_ok"]:
+                line += f" — выгрузка в порядке (склад {whs}: все {chk['days']} дн.)"
+                m = (chk.get("by_manager") or [None])[0]
+                if m and m.get("manager"):
+                    line += f"; больше всего упало у {m['manager']} ({rub(m['diff'])})"
+            else:
+                line += f" — проверить выгрузку склада {whs}: строк меньше обычного и у других филиалов"
+        lines.append(line)
     cl = f.clients
     cl_lines = []
     for x in cl["lost"]:
@@ -373,7 +480,10 @@ def render(f: Facts, items: list[str]) -> str:
             f"**Возвраты:** {rub(r['amount'])} — {pct(r['pct'], False)} к выручке при обычных "
             f"{pct(r['norm_pct'], False)}."
         )
-        reasons = ", ".join(f"{x['reason']} {rub(x['amount'])}" for x in r["by_reason"][:2])
+        reasons = ", ".join(
+            f"{reason_text(x.get('info'), x['reason']) if i == 0 else x['reason']} {rub(x['amount'])}"
+            for i, x in enumerate(r["by_reason"][:2])
+        )
         clients = ", ".join(f"{x['client']} {rub(x['amount'])}" for x in r.get("by_client", [])[:2])
         lines.append(f"- по причине: {reasons}; по клиенту: {clients}")
         sh = r.get("shipments") or {}
@@ -393,9 +503,17 @@ def render(f: Facts, items: list[str]) -> str:
     for x in new_it:
         by_text.setdefault(x["text"], []).append(x)
     for text, xs in by_text.items():
+        vals = sorted({v for x in xs for v in x.get("values", [])})
+        text = text + (f" ({', '.join(vals)})" if vals else "")
         whs = ", ".join(sorted(str(x["warehouse"]) for x in xs))
         lines.append(f"- сообщить ИТ: {text} (склад {whs}) — {sum(x['rows'] for x in xs)} строк")
-    old = sorted({x["text"] for x in d["auto_fixed"] + d["to_it"] if x["recurring"]})
+    old = sorted(
+        {
+            x["text"] + (f" ({', '.join(x['values'])})" if x.get("values") else "")
+            for x in d["auto_fixed"] + d["to_it"]
+            if x["recurring"]
+        }
+    )
     if old:
         lines.append(f"- без изменений с прошлых месяцев: {'; '.join(old)} — подробно в отчёте качества данных")
     if not (new_fixed or new_it or old or f.warning):
