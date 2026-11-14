@@ -92,6 +92,25 @@ def test_data_warning_only_when_gap_in_period() -> None:
     assert dt  # импорт для _workdays
 
 
+def test_model_rewrite_kept_only_if_facts_stay_facts() -> None:
+    from kp_analyst.summary.build import rejected
+
+    code = (
+        "**Всплеск возвратов**: 2,35 млн ₽, 31,9 % выручки. Почему: возвращают отгрузки 25.09–30.09.2026; "
+        "больше всего — client#11306. Кому: финансовому контролёру — сверить отгрузки."
+    )
+    good = (
+        "**Всплеск возвратов**: 2,35 млн ₽ — 31,9 % выручки. Почему: возвращают отгрузки 25.09–30.09.2026, "
+        "больше всего client#11306. Кому: финансовому контролёру — сверить отгрузки."
+    )
+    assert rejected(code, good) is None
+    # факт из данных подан гипотезой и добавлена своя причина — не принимается
+    invented = good.replace("Почему:", "Гипотеза: из-за качества партии;")
+    assert rejected(code, invented) == "метка «Почему:» не на месте"
+    assert rejected(code, good.replace("2,35", "2,53")) == "числа не из пункта"
+    assert rejected(code, good.replace("client#11306", "клиент")) == "пропали клиенты или менеджеры"
+
+
 # --- на выгрузке заказчика (в репозитории) --------------------------------------------------------------------
 
 real = pytest.mark.skipif(not DEFAULT_SOURCE.exists(), reason="нет выгрузки task/data/sales.db")

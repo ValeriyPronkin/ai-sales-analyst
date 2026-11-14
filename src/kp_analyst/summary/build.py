@@ -25,12 +25,15 @@ from kp_analyst.summary.render import item_text, render, select_top
 
 CACHE_DIR = REPO_ROOT / "build" / "summary"
 PSEUDO = re.compile(r"(?:client|manager)#[\w-]+")
+LABELS = ("Почему:", "Гипотеза:", "Кому:")
 REWRITE_PROMPT = (
     "Ты пишешь пункт еженедельной сводки для коммерческого директора — он читает её за 2 минуты. Перепиши пункт "
     "ниже живым деловым языком в 2–3 коротких предложения, порядок тот же: что случилось → насколько → почему "
     "(или «гипотеза: …, проверить: …») → кому и что сделать. Заголовок пункта оставь жирным в начале. Числа — только "
     "те, что в пункте, с теми же единицами; ничего не добавляй и не пересчитывай. Обозначения client#… и manager#… "
-    "оставь как есть. Без вступлений и без списков."
+    "оставь как есть. Метки «Почему:», «Гипотеза:» и «Кому:» сохрани дословно и на своих местах: что после «Почему:» "
+    "— факт из данных, что после «Гипотеза:» — непроверенное; причин от себя не добавляй. Без вступлений и без "
+    "списков."
 )
 
 
@@ -43,10 +46,28 @@ def _db_key(db: Path) -> str:
     return hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()[:12]
 
 
+def rejected(code_text: str, text: str) -> str | None:
+    """Почему текст модели нельзя принять вместо пункта кода; None — можно."""
+    from kp_analyst.agent.numbers import collect_sources, unverified_numbers
+
+    if not text:
+        return "пустой ответ"
+    if unverified_numbers(text, collect_sources([code_text])):
+        return "числа не из пункта"
+    if set(PSEUDO.findall(code_text)) - set(PSEUDO.findall(text)):
+        return "пропали клиенты или менеджеры"
+    # факт остаётся фактом, гипотеза — гипотезой: метки те же, что в пункте кода (выдуманных причин нет)
+    for lb in LABELS:
+        if (lb in code_text) != (lb in text) or text.count(lb) > 1:
+            return f"метка «{lb}» не на месте"
+    if len(text) > len(code_text) * 1.3:
+        return "слишком длинно"
+    return None
+
+
 def rewrite(items: list[str], provider: str | None, week: str) -> tuple[list[dict[str, Any]], float, str]:
     """Пункты словами модели — с проверкой чисел и псевдонимов; не прошёл — остаётся текст кода."""
     from kp_analyst.agent.loop import build_agent
-    from kp_analyst.agent.numbers import collect_sources, unverified_numbers
 
     agent = build_agent(provider)
     llm = agent.llm
@@ -69,10 +90,8 @@ def rewrite(items: list[str], provider: str | None, week: str) -> tuple[list[dic
         cost += llm.ledger.spent_question(qid)
         model = resp.model or model
         text = (resp.content or "").strip()
-        bad = unverified_numbers(text, collect_sources([t]))
-        lost = set(PSEUDO.findall(t)) - set(PSEUDO.findall(text))
-        if not text or bad or lost or len(text) > len(t) * 1.3:
-            why = "числа не из пункта" if bad else "пропали клиенты или менеджеры" if lost else "слишком длинно"
+        why = rejected(t, text)
+        if why:
             out.append({"text": t, "by_model": False, "note": f"текст модели не принят: {why}"})
         else:
             out.append({"text": text, "by_model": True, "note": ""})
