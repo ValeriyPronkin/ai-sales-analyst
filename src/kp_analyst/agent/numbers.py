@@ -14,7 +14,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-_DATE = re.compile(r"\b\d{4}-\d{2}(?:-\d{2})?\b|\b\d{1,2}\.\d{1,2}\.\d{2,4}\b")
+_DATE = re.compile(
+    r"\b\d{4}-\d{2}(?:-\d{2})?\b|\b\d{1,2}\.\d{1,2}\.\d{2,4}\b"
+    # «25.09», «к 18.10» — день.месяц без года (I-16); «19–25.10» — первый день диапазона дат
+    r"|\b(?:0[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])\b(?![.,]?\d)"
+    r"|\b(?:[1-9]|[12]\d|3[01])(?=[–-](?:0[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])\b)"
+)
 _CODE = re.compile(r"[A-Za-zА-Яа-яЁё]+[#-]\d[\w-]*|#\d[\w-]*")
 _SP = r"[   ]"
 _NUM = re.compile(

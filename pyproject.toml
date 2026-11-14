@@ -39,6 +39,7 @@ ignore = ["RUF001", "RUF002", "RUF003"]  # кириллица в строках 
 "tests/**" = ["S101", "S608", "S311"]
 "src/kp_analyst/etl/**" = ["S608"]
 "src/kp_analyst/metrics/**" = ["S608"]  # выражения только из DIMENSIONS, значения — параметрами
+"src/kp_analyst/summary/**" = ["S608"]  # в SQL — только число плейсхолдеров; значения и даты — параметрами
 
 [tool.mypy]
 python_version = "3.11"
