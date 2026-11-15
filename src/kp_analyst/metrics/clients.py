@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from kp_analyst.metrics.query import NOT_FOUND_PREFIX, QueryError, _connect, clean_db_path
+from kp_analyst.metrics.query import NOT_FOUND_PREFIX, QueryError, _check_month, _connect, clean_db_path
 
 CLIENT_DIMS = ("region", "channel")
 DEFAULT_WINDOWS = (3, 12)
@@ -35,6 +35,7 @@ class ClientsResult:
     mismatch: dict[str, Any]
     caveats: list[str]
     passport: dict[str, Any] = field(default_factory=dict)
+    new: dict[str, Any] | None = None  # новые клиенты периода: первая покупка и карточка в CRM (задание 11, п.7)
 
     def payload(self) -> dict[str, Any]:
         out = asdict(self)
@@ -53,7 +54,11 @@ def count_clients(
     filters: dict[str, Any] | None = None,
     windows: list[int] | None = None,
     db: Path | None = None,
+    month_from: str | None = None,
+    month_to: str | None = None,
 ) -> ClientsResult:
+    _check_month(month_from, "month_from")
+    _check_month(month_to, "month_to")
     flt: dict[str, list[str]] = {}
     for dim, v in (filters or {}).items():
         if dim not in CLIENT_DIMS:
@@ -103,6 +108,27 @@ def count_clients(
             params,
         ).fetchone()[0]
         data_end = conn.execute("SELECT MAX(month) FROM sales WHERE in_revenue = 1").fetchone()[0]
+        new = None
+        if month_from or month_to:
+            mf, mt = month_from or month_to, month_to or month_from
+            first = conn.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(f.rev), 0) FROM (SELECT s.client_id, MIN(s.month) AS m, "
+                "SUM(CASE WHEN s.month BETWEEN ? AND ? THEN s.amount ELSE 0 END) AS rev FROM sales s "
+                "WHERE s.in_revenue = 1 GROUP BY s.client_id) f JOIN clients c ON c.client_id = f.client_id "
+                f"WHERE f.m BETWEEN ? AND ? AND {cw}",
+                [mf, mt, mf, mt, *params],
+            ).fetchone()
+            cards = conn.execute(
+                f"SELECT COUNT(*) FROM clients c WHERE {cw} AND substr(c.created_at, 1, 7) BETWEEN ? AND ?",
+                [*params, mf, mt],
+            ).fetchone()[0]
+            new = {
+                "month_from": mf,
+                "month_to": mt,
+                "first_purchase": int(first[0]),
+                "first_purchase_revenue": round(float(first[1]), 2),
+                "cards_created": int(cards),
+            }
         out_windows = []
         mismatch: dict[str, Any] = {}
         for n in wins:
@@ -177,4 +203,6 @@ def count_clients(
         "caveats": caveats,
         "outcome": "ok",
     }
-    return ClientsResult("ok", flt, data_end, crm, out_windows, mismatch, caveats, passport)
+    if new:
+        passport["new"] = new
+    return ClientsResult("ok", flt, data_end, crm, out_windows, mismatch, caveats, passport, new)

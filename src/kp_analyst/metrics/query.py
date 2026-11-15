@@ -34,6 +34,7 @@ RETURN_EXPR: dict[str, str] = {
     "warehouse": "r.warehouse",
     "channel": f"COALESCE(r.channel, '{UNKNOWN_REGION}')",
     "category": f"COALESCE(r.category, '{UNKNOWN_CATEGORY}')",
+    "product": "COALESCE((SELECT p.name FROM products p WHERE p.product_id = r.product_id), 'товар ' || r.product_id)",
     "month": "r.month",
 }
 RETURN_CATEGORY = RETURN_EXPR["category"]
@@ -50,6 +51,8 @@ DIMENSIONS: dict[str, str] = {
     "category": f"COALESCE(s.category, '{UNKNOWN_CATEGORY}')",
     "channel": f"COALESCE(s.channel, '{UNKNOWN_REGION}')",
     "client": f"'{CLIENT_PREFIX}' || s.client_id",
+    # товар — наименование из справочника номенклатуры (задание 11, п.6: товары в выгрузке есть, ~420 позиций)
+    "product": "COALESCE((SELECT p.name FROM products p WHERE p.product_id = s.product_id), 'товар ' || s.product_id)",
     "manager": f"'{MANAGER_PREFIX}' || COALESCE(s.manager_code, '?')",
     # за кем клиент записан в CRM сейчас (может отличаться от менеджера продажи, D-38)
     "crm_manager": f"'{MANAGER_PREFIX}' || COALESCE((SELECT cl.manager_code FROM clients cl "
@@ -455,6 +458,9 @@ def query(
         if not flt or set(flt) <= {"region", "month"}:
             caveats += spike_notes(conn, region_one, month_from, month_to, load_dictionaries().caveat_min_share)
         returns = _returns(conn, flt, month_from, month_to, date_from, date_to)
+        prior_note = None if coh else prior_returns_note(conn, flt, date_from or month_from, month_to, date_to, total)
+        if prior_note:
+            caveats.append(prior_note)
         if total > 0 and returns["amount"]:
             # доля возвратов к выручке того же среза и периода — считает код (I-09, D-49)
             returns["pct_of_revenue"] = round(returns["amount"] / total * 100, 2)
@@ -705,6 +711,49 @@ def _date_span(dates: list[str]) -> str:
 
 
 SPIKE_PREFIX = "Всплеск возвратов"
+PRIOR_PREFIX = "Возвраты к отгрузкам другого периода"
+
+
+def prior_returns_note(
+    conn: sqlite3.Connection,
+    flt: dict[str, list[str]],
+    period_from: str | None,
+    month_to: str | None,
+    date_to: str | None,
+    base: float,
+) -> str | None:
+    """Возвраты периода к отгрузкам раньше периода (D-72, задание 11, п.7): под вопросом выручка и план того периода.
+    Только если их больше доли answer.returns_note_share от выручки среза."""
+    if not period_from or base <= 0:
+        return None
+    start = period_from if len(period_from) == 10 else f"{period_from}-01"
+    where, params = ["r.return_date >= ?", "o.od < ?"], [start, start]
+    if date_to:
+        where.append("r.return_date <= ?")
+        params.append(date_to)
+    elif month_to:
+        where.append("r.month <= ?")
+        params.append(month_to)
+    for dim, values in flt.items():
+        if dim in RETURN_EXPR and dim != "month":
+            where.append(f"{RETURN_EXPR[dim]} IN ({','.join('?' * len(values))})")
+            params.extend(values)
+    orders = "(SELECT order_id, MIN(order_date) AS od FROM sales GROUP BY order_id)"
+    amount, first, last, region = conn.execute(
+        f"SELECT COALESCE(SUM(r.amount), 0), MIN(o.od), MAX(o.od), "
+        f"(SELECT r2.region FROM returns r2 JOIN {orders} o2 ON o2.order_id = r2.order_id "
+        f"WHERE r2.return_date >= ? AND o2.od < ? GROUP BY r2.region ORDER BY SUM(r2.amount) DESC LIMIT 1) "
+        f"FROM returns r JOIN {orders} o ON o.order_id = r.order_id WHERE {' AND '.join(where)}",
+        [start, start, *params],
+    ).fetchone()
+    if not amount or amount < load_dictionaries().returns_note_share * base:
+        return None
+    span = first[:7] if first[:7] == last[:7] else f"{first[:7]}..{last[:7]}"
+    where_txt = "" if "region" in flt or not region else f", больше всего — {region}"
+    return (
+        f"{PRIOR_PREFIX}: {_rub(amount)} ₽ возвратов периода относятся к отгрузкам {span}{where_txt} — под "
+        "вопросом выручка и выполнение плана того периода."
+    )
 
 
 def spike_notes(
