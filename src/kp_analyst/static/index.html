@@ -77,6 +77,7 @@
   .weekly select, .weekly input { font: inherit; font-size: 13px; color: var(--text); background: var(--card);
                   border: 1px solid var(--line); border-radius: 8px; padding: 3px 6px; }
   #weekly { padding: 4px 10px; font-size: 13px; }
+  #week { width: 15.5em; }
   .pp .ask-chat { padding: 2px 8px; font-size: 12px; font-weight: 400; margin-left: 6px; }
   @media (max-width: 560px) { form { flex-direction: column; } button[type=submit] { padding: 12px; } }
 </style>
@@ -101,7 +102,7 @@
     </form>
     <div class="convo"><span id="ctx">Новый разговор</span>
       <span class="weekly"><select id="city" title="мой город: вопросы без другого города и «мои клиенты» — по нему"><option value="">все города</option></select>
-      <input type="text" id="week" inputmode="numeric" size="20" placeholder="неделя по дату: дд.мм.гггг" title="любой день недели, дд.мм.гггг; пусто — последняя неделя данных">
+      <input type="text" id="week" inputmode="numeric" placeholder="неделя по дату: дд.мм.гггг" title="любой день недели, дд.мм.гггг; пусто — последняя неделя данных">
       <button type="button" id="weekly">Сводка недели</button>
       <button type="button" id="reset">Новый разговор</button></span></div>
     <details class="prod"><summary>Как это работает в проде и сколько стоит</summary>
