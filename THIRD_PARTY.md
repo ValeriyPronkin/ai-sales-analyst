@@ -16,6 +16,7 @@
 | ruff | >=0.6 | MIT | dev: линтер и форматтер |
 | playwright | >=1.65 | Apache-2.0 | dev: автозапись видео (`scripts/record_video.py`), браузер Chromium ставится отдельно |
 | imageio-ffmpeg | >=0.8 | BSD-2-Clause | dev: ffmpeg для перевода записи webm → mp4 (без монтажа) |
+| edge-tts | >=7.0 | LGPL-3.0 | dev: голос видео синтезом речи (`scripts/voice.py`); онлайн-сервис синтеза Microsoft Edge, без ключа; уходит только текст голоса из `docs/VIDEO.md`; в CI не запускается |
 | hatchling | >=1.25 | MIT | сборка пакета |
 
 ## Прочие компоненты

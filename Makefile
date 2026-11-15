@@ -25,6 +25,7 @@ summary: install
 
 ## Видео автозаписью (задание 14): VIDEO_Q6="вопрос со стороны" make video → build/video/take-*.mp4 и журнал кадров.
 ## Нужен ключ модели в .env; браузер — один раз: uv run playwright install chromium. В CI не запускается.
+## С голосом по умолчанию (D-77, нужна сеть: edge-tts) → ещё take-*-voice.mp4; VOICE=0 make video — без голоса.
 video: install
 	uv run $(if $(wildcard .env),--env-file .env,) python scripts/record_video.py
 
