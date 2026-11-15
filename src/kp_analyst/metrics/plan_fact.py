@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.etl.plan import version_key
 from kp_analyst.metrics.query import (
     NOT_FOUND_PREFIX,
@@ -32,6 +33,14 @@ FORMULA = (
     "есть план. План — из файла плана, сумма переведена в рубли по единице из заголовка файла; если у месяца "
     "несколько версий плана, действует последняя по номеру версии, остальные показаны отдельно (versions). "
     "Версии не складываются."
+)
+PRIOR_PREFIX = "Возвраты к отгрузкам другого периода"
+RETURNS_FORMULA = (
+    "Выполнение считается за вычетом возвратов (D-72): fact_net = отгружено (fact) − возвраты, пришедшие в этом "
+    "периоде (по дате возврата, регион и категория — по строке продажи); pct_net — выполнение за вычетом возвратов, "
+    "pct — по отгрузкам. returns_prior — из этих возвратов те, что относятся к отгрузкам раньше периода (prior_from.."
+    "prior_to — месяцы тех отгрузок): под вопросом выполнение плана того периода. returns_of_shipments — все возвраты "
+    "по отгрузкам этого периода, когда бы их ни вернули; pct_net_shipments — выполнение без них."
 )
 FORECAST_FORMULA = (
     "План к дате: факт с 1-го числа месяца по дату (последний день данных, если он раньше) против плана всего месяца. "
@@ -56,6 +65,9 @@ class PlanFactResult:
     filters: dict[str, list[str]]
     passport: dict[str, Any] = field(default_factory=dict)
     assumption: str | None = None  # П-8: плана за период нет — взят тот же период ближайшего года с планом
+    returns: float = 0.0  # возвраты, пришедшие в периоде (D-72)
+    fact_net: float | None = None
+    pct_net: float | None = None
 
     def payload(self) -> dict[str, Any]:
         """Что уходит в LLM. Комментарий версии — свободный текст из файла заказчика: только в паспорте человеку."""
@@ -68,6 +80,104 @@ class PlanFactResult:
 
 def _pct(fact: float, plan: float) -> float | None:
     return round(fact / plan * 100, 1) if plan else None
+
+
+def _plan_returns(
+    path: Path, by: str | None, flt: dict[str, list[str]], d_from: str, d_to: str
+) -> tuple[dict[Any, dict[str, Any]], dict[Any, dict[str, Any]]]:
+    """Возвраты для план-факта (D-72): по дате возврата в периоде (и сколько из них — к отгрузкам раньше периода)
+    и по отгрузкам периода (когда бы ни вернули). Группа — регион или категория строки продажи (D-61)."""
+    orders = "(SELECT order_id, MIN(order_date) AS od FROM sales GROUP BY order_id)"
+    g = f"r.{by}" if by else "NULL"
+    fw, fp = [], []
+    for dim, values in flt.items():
+        fw.append(f"r.{dim} IN ({','.join('?' * len(values))})")
+        fp.extend(values)
+    extra = "".join(f" AND {w}" for w in fw)
+    conn = _connect(path)
+    try:
+        by_return = {
+            k: {
+                "amount": float(a or 0),
+                "prior": float(pr or 0),
+                "prior_from": (pf or "")[:7] or None,
+                "prior_to": (pt or "")[:7] or None,
+            }
+            for k, a, pr, pf, pt in conn.execute(
+                f"SELECT {g}, SUM(r.amount), SUM(CASE WHEN o.od < ? THEN r.amount ELSE 0 END), "
+                "MIN(CASE WHEN o.od < ? THEN o.od END), MAX(CASE WHEN o.od < ? THEN o.od END) "
+                f"FROM returns r LEFT JOIN {orders} o ON o.order_id = r.order_id "
+                f"WHERE r.return_date BETWEEN ? AND ?{extra} GROUP BY 1",
+                [d_from, d_from, d_from, d_from, d_to, *fp],
+            )
+        }
+        by_shipment = {
+            k: {"amount": float(a or 0), "later": float(lt or 0), "later_to": (lm or "")[:7] or None}
+            for k, a, lt, lm in conn.execute(
+                f"SELECT {g}, SUM(r.amount), SUM(CASE WHEN r.return_date > ? THEN r.amount ELSE 0 END), "
+                "MAX(CASE WHEN r.return_date > ? THEN r.return_date END) "
+                f"FROM returns r JOIN {orders} o ON o.order_id = r.order_id "
+                f"WHERE o.od BETWEEN ? AND ?{extra} GROUP BY 1",
+                [d_to, d_to, d_from, d_to, *fp],
+            )
+        }
+    finally:
+        conn.close()
+    return by_return, by_shipment
+
+
+def _returns_caveats(
+    rows: list[dict[str, Any]],
+    by: str | None,
+    path: Path,
+    flt: dict[str, list[str]],
+    months: list[str],
+    depth: int,
+) -> list[str]:
+    """Возвраты к отгрузкам другого периода — оговорку пишет код, с числами того периода (D-72): модель путала,
+    к какому периоду относится «выполнение без вернувшихся отгрузок»."""
+    share = load_dictionaries().returns_note_share
+    out = []
+    for r in rows:
+        name = r.get(by) if by else "Итого"
+        fact = float(r["fact"] or 0)
+        if not fact:
+            continue
+        if r["returned_later"] >= share * fact:
+            out.append(
+                f"{PRIOR_PREFIX}: {name} — из отгрузок {months[0]}..{months[-1]} позже вернули "
+                f"{_rub(r['returned_later'])} ₽; без всех вернувшихся отгрузок выполнение плана этого периода — "
+                f"{_p(r['pct_net_shipments'])} % вместо {_p(r['pct'])} % по отгрузкам: выполнение под вопросом."
+            )
+        if r["returns_prior"] >= share * fact and r["prior_from"] and depth == 0 and by in (None, "region"):
+            span = r["prior_from"] if r["prior_from"] == r["prior_to"] else f"{r['prior_from']}..{r['prior_to']}"
+            prior = plan_fact(
+                filters={**flt, **({"region": [name]} if by else {})},
+                by=by,
+                month_from=r["prior_from"],
+                month_to=r["prior_to"],
+                db=path,
+                _prior_depth=1,
+            )
+            pr = next((x for x in prior.rows if (x.get(by) if by else None) == (name if by else None)), None)
+            tail = (
+                f": план {span} — {_p(pr['pct'])} % по отгрузкам, без вернувшихся — {_p(pr['pct_net_shipments'])} %"
+                if pr
+                else ""
+            )
+            out.append(
+                f"{PRIOR_PREFIX}: {name} — {_rub(r['returns_prior'])} ₽ возвратов этого периода относятся к "
+                f"отгрузкам {span}; под вопросом выполнение плана того периода{tail}."
+            )
+    return out
+
+
+def _p(v: float | None) -> str:
+    return "—" if v is None else f"{v:.1f}".replace(".", ",")
+
+
+def _rub(v: float) -> str:
+    return f"{v:,.0f}".replace(",", " ")
 
 
 def _plan_where(flt: dict[str, list[str]], months: list[str]) -> tuple[str, list[Any]]:
@@ -86,6 +196,7 @@ def plan_fact(
     month_to: str | None = None,
     db: Path | None = None,
     date_to: str | None = None,
+    _prior_depth: int = 0,
 ) -> PlanFactResult:
     _check_date(date_to, "date_to")
     if date_to:  # план месяца к дате (I-16): месяц — тот, в который попадает дата
@@ -227,24 +338,44 @@ def plan_fact(
             + "; ".join(f"{k}: {v:,.0f} ₽".replace(",", " ") for k, v in outside.items())
             + "."
         )
+    d_from = f"{months[0]}-01"
+    last_m = dt.date.fromisoformat(f"{months[-1]}-01")
+    d_to = to_date or f"{months[-1]}-{calendar.monthrange(last_m.year, last_m.month)[1]:02d}"
+    ret_by, ship_by = _plan_returns(path, by, flt, d_from, d_to)
     rows = []
     for k in keys:
         p, f = float(plan_rows.get(k) or 0.0), float(fact_by.get(k) or 0.0)
+        rr = ret_by.get(k, {"amount": 0.0, "prior": 0.0, "prior_from": None, "prior_to": None})
+        sh = ship_by.get(k, {"amount": 0.0, "later": 0.0, "later_to": None})
+        net = f - rr["amount"]
         rows.append(
             {
                 **({by: k} if by else {}),
                 "plan": round(p, 2),
                 "fact": round(f, 2),
                 "pct": _pct(f, p),
-                "diff": round(f - p, 2),
-                "met": (f >= p) if p else None,
+                "returns": round(rr["amount"], 2),
+                "returns_pct_of_fact": round(rr["amount"] / f * 100, 1) if f else None,
+                "fact_net": round(net, 2),
+                "pct_net": _pct(net, p),
+                "diff": round(net - p, 2),
+                "met": (net >= p) if p else None,  # выполнение — за вычетом возвратов (D-72)
+                "met_shipped": (f >= p) if p else None,
+                "returns_prior": round(rr["prior"], 2),
+                "prior_from": rr["prior_from"],
+                "prior_to": rr["prior_to"],
+                "returns_of_shipments": round(sh["amount"], 2),
+                "returned_later": round(sh["later"], 2),
+                "pct_net_shipments": _pct(f - sh["amount"], p),
             }
         )
+    caveats += _returns_caveats(rows, by, path, flt, months, _prior_depth)
     if to_date:
         day = dt.date.fromisoformat(to_date)
         elapsed, days = day.day, calendar.monthrange(day.year, day.month)[1]
         for r in rows:
-            fc, pl = float(r["fact"] or 0.0) / elapsed * days, float(r["plan"] or 0.0)
+            # прогноз — темп отгрузок; пришедшие возвраты вычитаются, будущие не угадываются
+            fc, pl = float(r["fact"] or 0.0) / elapsed * days - float(r["returns"]), float(r["plan"] or 0.0)
             r.update(
                 days_elapsed=elapsed,
                 days_in_month=days,
@@ -254,9 +385,11 @@ def plan_fact(
             )
         if date_to and to_date != date_to:
             caveats.insert(0, f"Данные по {day.strftime('%d.%m.%Y')}: факт к дате — за {elapsed} дн. из {days}.")
-    rows.sort(key=lambda r: (r["pct"] is None, r["pct"] if r["pct"] is not None else 0))
+    rows.sort(key=lambda r: (r["pct_net"] is None, r["pct_net"] if r["pct_net"] is not None else 0))
     total_plan = round(sum(float(v or 0) for v in plan_rows.values()), 2)
     total_fact = round(fact.total, 2)
+    total_ret = round(sum(x["amount"] for x in ret_by.values()), 2)
+    total_net = round(total_fact - total_ret, 2)
     # выполнение, если бы во всех месяцах с несколькими версиями действовала эта версия
     for v in versions:
         same = [x for x in versions if x["version"] == v["version"]]
@@ -265,7 +398,7 @@ def plan_fact(
         v["pct_if_used"] = _pct(total_fact, alt)
     passport = {
         "metric": "plan_fact",
-        "formula": FORMULA + (" " + FORECAST_FORMULA if to_date else ""),
+        "formula": FORMULA + " " + RETURNS_FORMULA + (" " + FORECAST_FORMULA if to_date else ""),
         "filters": flt,
         "by": [by] if by else [],
         "period": {"month_from": months[0], "month_to": months[-1], **({"date_to": to_date} if to_date else {})},
@@ -274,6 +407,9 @@ def plan_fact(
         "total": total_fact,
         "plan": total_plan,
         "pct": _pct(total_fact, total_plan),
+        "returns": total_ret,
+        "fact_net": total_net,
+        "pct_net": _pct(total_net, total_plan),
         "plan_sql": plan_sql,
         "plan_params": pp,
         "sql": fact.passport.sql,
@@ -297,6 +433,10 @@ def plan_fact(
         caveats,
         flt,
         passport,
+        None,
+        total_ret,
+        total_net,
+        _pct(total_net, total_plan),
     )
 
 

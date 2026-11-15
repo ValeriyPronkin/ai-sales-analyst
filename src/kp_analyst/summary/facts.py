@@ -169,6 +169,57 @@ def _regions_of_warehouses(conn: sqlite3.Connection, warehouses: set[str], p: Pe
     return out
 
 
+def reason_info(conn: sqlite3.Connection, code: str | None, p: Period) -> dict[str, Any]:
+    """Код причины возврата: расшифровка — если почти у всех его возвратов один комментарий в выгрузке; новый — если
+    впервые встретился в этом или прошлом месяце (сам по себе сигнал, задание 10)."""
+    if not code:
+        return {}
+    n, first = conn.execute(
+        "SELECT COUNT(*), MIN(return_date) FROM returns WHERE reason_code = ? AND return_date <= ?", (code, p.end)
+    ).fetchone()
+    top = conn.execute(
+        "SELECT TRIM(comment), COUNT(*) FROM returns WHERE reason_code = ? AND return_date <= ? "
+        "AND TRIM(COALESCE(comment, '')) <> '' GROUP BY 1 ORDER BY 2 DESC LIMIT 1",
+        (code, p.end),
+    ).fetchone()
+    label = top[0] if top and n >= 5 and top[1] >= 0.9 * n and len(top[0]) <= 60 else None
+    prev_month = _d(_add_months(dt.date.fromisoformat(p.month_from), -1))
+    return {"code": code, "label": label, "first_date": first, "new": bool(first and first >= prev_month), "count": n}
+
+
+def prior_returns_detail(conn: sqlite3.Connection, region: str, p: Period) -> dict[str, Any]:
+    """Возвраты месяца к дате по филиалу, относящиеся к отгрузкам раньше месяца: код причины, клиенты, даты отгрузок."""
+    orders = "(SELECT order_id, MIN(order_date) AS od FROM sales GROUP BY order_id)"
+    base = (
+        f"FROM returns r JOIN {orders} o ON o.order_id = r.order_id WHERE r.region = ? "
+        "AND r.return_date BETWEEN ? AND ? AND o.od < ?"
+    )
+    args = (region, p.month_from, p.end, p.month_from)
+    reason = conn.execute(
+        f"SELECT r.reason_code, SUM(r.amount) {base} GROUP BY 1 ORDER BY 2 DESC LIMIT 1", args
+    ).fetchone()
+    first, last = conn.execute(
+        f"SELECT MIN(o.od), MAX(o.od) {base} AND r.reason_code IS ?", (*args, reason[0] if reason else None)
+    ).fetchone()
+    clients = [
+        {"client_id": cid, "amount": round(float(a), 2)}
+        for cid, a in conn.execute(
+            f"SELECT r.client_id, SUM(r.amount) {base} AND r.client_id IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 3",
+            args,
+        )
+    ]
+    info = _client_info(conn, [c["client_id"] for c in clients])
+    for c in clients:
+        c.update(info.get(c["client_id"], {"client": f"{CLIENT_PREFIX}{c['client_id']}"}))
+    return {
+        "reason": reason_info(conn, reason[0], p) if reason else {},
+        "reason_amount": round(float(reason[1]), 2) if reason else 0.0,
+        "ship_from": first,
+        "ship_to": last,
+        "clients": clients,
+    }
+
+
 # --- 3. план к дате -------------------------------------------------------------------------------------------
 
 
@@ -209,26 +260,51 @@ def plan_to_date(p: Period, cfg: dict[str, Any], db: Path | None) -> dict[str, A
     ya = query(by=["region"], date_from=_d(ya_end.replace(day=1)), date_to=_d(ya_end), db=db, limit=50)
     ya_by = {r["region"]: float(r["revenue"]) for r in ya.rows}
     closed = end.day == calendar.monthrange(end.year, end.month)[1]
+    share = load_dictionaries().returns_note_share
     rows = []
     for r in pf.rows:
         region = r.get("region")
-        fc = float(r.get("forecast") or r["fact"])
-        rows.append(
-            {
-                "region": region,
-                "fact": r["fact"],
-                "plan": r["plan"],
-                "pct": r["pct"],
-                "forecast": round(fc, 2),
-                "forecast_pct": r.get("forecast_pct"),
-                "on_track": r.get("on_track"),
-                "ya_fact": round(ya_by.get(region, 0.0), 2),
-                "ya_pct": _pct(float(r["fact"]), ya_by.get(region, 0.0)),
-                "suspicious": bool(
-                    r.get("forecast_pct") and r["forecast_pct"] >= cfg["plan"]["suspicious_forecast_pct"]
-                ),
-            }
-        )
+        fc_raw = r.get("forecast")
+        fc = float(fc_raw if fc_raw is not None else (r["fact_net"] or 0.0))
+        fact = float(r["fact"])
+        row = {
+            "region": region,
+            "fact": r["fact"],  # отгружено
+            "returns": r["returns"],
+            "fact_net": r["fact_net"],
+            "plan": r["plan"],
+            "pct": r["pct"],  # по отгрузкам
+            "pct_net": r["pct_net"],  # выполнение — за вычетом возвратов (D-72)
+            "met": r["met"],
+            "met_shipped": r["met_shipped"],
+            "returns_big": bool(fact and r["returns"] / fact >= share),
+            "returns_pct_of_fact": r["returns_pct_of_fact"],
+            "forecast": round(fc, 2),
+            "forecast_pct": r.get("forecast_pct"),
+            "on_track": r.get("on_track"),
+            "ya_fact": round(ya_by.get(region, 0.0), 2),
+            "ya_pct": _pct(fact, ya_by.get(region, 0.0)),
+            "suspicious": bool(r.get("forecast_pct") and r["forecast_pct"] >= cfg["plan"]["suspicious_forecast_pct"]),
+            "returns_prior": r["returns_prior"],
+            "prior_from": r["prior_from"],
+            "prior_to": r["prior_to"],
+        }
+        if fact and r["returns_prior"] / fact >= share and r["prior_from"]:
+            # возвраты к отгрузкам прошлого периода: под вопросом выполнение плана ТОГО периода (задание 10, п.1)
+            prior = plan_fact(month_from=r["prior_from"], month_to=r["prior_to"], db=db, filters={"region": region})
+            pr = next((x for x in prior.rows if x.get("region") == region), None)
+            if pr:
+                row["prior_check"] = {
+                    "month_from": r["prior_from"],
+                    "month_to": r["prior_to"],
+                    "plan": pr["plan"],
+                    "fact": pr["fact"],
+                    "pct": pr["pct"],
+                    "returns_of_shipments": pr["returns_of_shipments"],
+                    "pct_net_shipments": pr["pct_net_shipments"],
+                    "passport": prior.passport,
+                }
+        rows.append(row)
     order = {r["region"]: i for i, r in enumerate(sorted(rows, key=lambda x: -float(x["plan"] or 0)))}
     rows.sort(key=lambda x: order[x["region"]])
     return {
@@ -239,6 +315,9 @@ def plan_to_date(p: Period, cfg: dict[str, Any], db: Path | None) -> dict[str, A
         "plan": pf.plan,
         "fact": pf.fact,
         "pct": pf.pct,
+        "returns": pf.returns,
+        "fact_net": pf.fact_net,
+        "pct_net": pf.pct_net,
         "rows": rows,
         "versions": [v for v in pf.versions if v.get("effective")],
         "passports": {"plan": pf.passport, "plan_ya": _passport(ya)},
@@ -312,6 +391,9 @@ def week_changes(conn: sqlite3.Connection, p: Period, cfg: dict[str, Any], db: P
                     }
                 )
     out_rows.sort(key=lambda r: (-max(abs(r["prev_diff"]), abs(r["ya_diff"])), r["dim"], str(r["group"])))
+    for row in out_rows[: int(c["max_lines"])]:
+        if row["dim"] == "region" and min(row["prev_diff"], row["ya_diff"]) < 0:
+            row["check"] = region_drop_check(conn, str(row["group"]), p)
     return {
         "total": {
             "cur": round(total["cur"], 2),
@@ -328,6 +410,73 @@ def week_changes(conn: sqlite3.Connection, p: Period, cfg: dict[str, Any], db: P
             "prev": f"Выручка по филиалам с {p.prev_from} по {p.prev_to}",
             "ya": f"Выручка по филиалам с {p.ya_from} по {p.ya_to}",
         },
+    }
+
+
+def region_drop_check(conn: sqlite3.Connection, region: str, p: Period) -> dict[str, Any]:
+    """Резкое падение филиала — сначала выгрузка (задание 10, п.4): все ли дни загружены, не упали ли так же строки
+    других филиалов на тех же складах; затем — у кого из менеджеров упало (по равным дням)."""
+    cur, prev = (p.week_from, p.end), (p.prev_from, p.prev_to)
+    hist_from = _d(dt.date.fromisoformat(p.week_from) - dt.timedelta(days=56))
+    whs = [
+        w
+        for w, share in conn.execute(
+            "SELECT warehouse, SUM(amount) / (SELECT SUM(amount) FROM sales WHERE in_revenue = 1 AND region = ? "
+            "AND order_date BETWEEN ? AND ?) FROM sales WHERE in_revenue = 1 AND region = ? AND order_date BETWEEN ? "
+            "AND ? GROUP BY warehouse",
+            (region, hist_from, p.prev_to, region, hist_from, p.prev_to),
+        )
+        if w and share and share >= 0.2
+    ]
+    days = {}
+    for k, (f, t) in {"cur": cur, "prev": prev}.items():
+        days[k] = conn.execute(
+            "SELECT COUNT(DISTINCT order_date) FROM sales WHERE region = ? AND order_date BETWEEN ? AND ?",
+            (region, f, t),
+        ).fetchone()[0]
+    others = []
+    for w in whs:
+        a, b = conn.execute(
+            "SELECT SUM(order_date BETWEEN ? AND ?), SUM(order_date BETWEEN ? AND ?) FROM sales WHERE warehouse = ? "
+            "AND (region IS NULL OR region <> ?)",
+            (*cur, *prev, w, region),
+        ).fetchone()
+        if b:
+            others.append({"warehouse": w, "lines": int(a or 0), "lines_prev": int(b), "pct": _pct(a or 0, b)})
+    wh_days = {
+        w: conn.execute(
+            "SELECT COUNT(DISTINCT order_date) FROM sales WHERE warehouse = ? AND order_date BETWEEN ? AND ?", (w, *cur)
+        ).fetchone()[0]
+        for w in whs
+    }
+    company_days = conn.execute(
+        "SELECT COUNT(DISTINCT order_date) FROM sales WHERE order_date BETWEEN ? AND ?", cur
+    ).fetchone()[0]
+    load_ok = (
+        days["cur"] >= days["prev"]
+        and all(d >= company_days for d in wh_days.values())
+        and all((o["pct"] or 0) > -30 for o in others)
+    )
+    mgr: list[dict[str, Any]] = sorted(
+        (
+            {"manager": f"{MANAGER_PREFIX}{code}" if code else None, "diff": round(float(a) - float(b), 2)}
+            for code, a, b in conn.execute(
+                "SELECT manager_code, SUM(CASE WHEN order_date BETWEEN ? AND ? THEN amount ELSE 0 END), "
+                "SUM(CASE WHEN order_date BETWEEN ? AND ? THEN amount ELSE 0 END) FROM sales WHERE in_revenue = 1 "
+                "AND region = ? AND order_date BETWEEN ? AND ? GROUP BY manager_code",
+                (*cur, *prev, region, p.prev_from, p.end),
+            )
+        ),
+        key=lambda m: (m["diff"], str(m["manager"])),
+    )[:2]
+    return {
+        "load_ok": load_ok,
+        "warehouses": whs,
+        "warehouse_days": wh_days,
+        "days": company_days,
+        "region_days": days,
+        "others_on_warehouses": others,
+        "by_manager": [m for m in mgr if m["diff"] < 0],
     }
 
 
@@ -477,6 +626,8 @@ def managers_facts(conn: sqlite3.Connection, p: Period, cfg: dict[str, Any]) -> 
         fire = known.get(code)
         if fire and fire <= p.end:
             continue  # уволенные — в блоке клиентов
+        if code not in known:
+            continue  # код вне справочника — проблема данных, не бизнес-вывод (задание 10, п.3)
         if hist - last >= c["drop_rub"] and last <= hist * (1 - c["drop_pct"] / 100):
             rows.append(
                 {
@@ -573,9 +724,10 @@ def data_problems(conn: sqlite3.Connection, p: Period, warn: list[dict[str, Any]
     months = sorted({p.week_from[:7], p.end[:7], p.month_from[:7]})
     prev_month = _d(_add_months(dt.date.fromisoformat(p.month_from), -1))[:7]
     fixed, it = [], []
-    for cls, wh, n, amt, first in conn.execute(
+    for cls, wh, n, amt, first, values in conn.execute(
         f"SELECT f.class, f.warehouse, SUM(f.rows), SUM(f.amount), "
-        f"(SELECT MIN(g.period) FROM dq_findings g WHERE g.class = f.class AND g.warehouse IS f.warehouse) "
+        f"(SELECT MIN(g.period) FROM dq_findings g WHERE g.class = f.class AND g.warehouse IS f.warehouse), "
+        f"GROUP_CONCAT(DISTINCT CASE WHEN f.class = 'unknown_code' THEN f.value END) "
         f"FROM dq_findings f WHERE f.period IN ({','.join('?' * len(months))}) "
         "GROUP BY f.class, f.warehouse ORDER BY SUM(f.amount) DESC",
         months,
@@ -587,6 +739,7 @@ def data_problems(conn: sqlite3.Connection, p: Period, warn: list[dict[str, Any]
             "amount": round(float(amt or 0), 2),
             "since": first,
             "recurring": bool(first and first <= prev_month),
+            "values": sorted(set((values or "").split(","))) if values else [],
         }
         if cls in AUTO_FIXED:
             fixed.append({**item, "text": AUTO_FIXED[cls]})
@@ -638,8 +791,15 @@ def collect(week: str | None = None, db: Path | None = None, cfg: dict[str, Any]
     conn = _connect(db or clean_db_path())
     try:
         for r in plan["rows"]:
-            if r["on_track"] is False or (plan["closed"] and (r["pct"] or 0) < 100):
+            if r["on_track"] is False or (plan["closed"] and (r["pct_net"] or 0) < 100):
                 r["explain"] = explain_region(conn, r["region"], p)
+            if r.get("prior_check"):
+                r["prior_check"]["detail"] = prior_returns_detail(conn, r["region"], p)
+        for x in returns.get("by_reason", []):
+            x["info"] = reason_info(conn, x.get("reason"), p)
+        for x in clients.get("dropped_all", []):
+            if x.get("returned_reason"):
+                x["returned_info"] = reason_info(conn, x["returned_reason"], p)
     finally:
         conn.close()
     return Facts(p, warn, affected, plan, changes, clients, managers, returns, data, minfo)
