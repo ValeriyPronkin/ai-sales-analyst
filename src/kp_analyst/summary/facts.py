@@ -285,11 +285,11 @@ def plan_to_date(p: Period, cfg: dict[str, Any], db: Path | None) -> dict[str, A
             "ya_fact": round(ya_by.get(region, 0.0), 2),
             "ya_pct": _pct(fact, ya_by.get(region, 0.0)),
             "suspicious": bool(r.get("forecast_pct") and r["forecast_pct"] >= cfg["plan"]["suspicious_forecast_pct"]),
-            "returns_prior": r["returns_prior"],
-            "prior_from": r["prior_from"],
-            "prior_to": r["prior_to"],
+            "returns_prior": r.get("returns_prior", 0.0),
+            "prior_from": r.get("prior_from"),
+            "prior_to": r.get("prior_to"),
         }
-        if fact and r["returns_prior"] / fact >= share and r["prior_from"]:
+        if fact and row["returns_prior"] / fact >= share and row["prior_from"]:
             # возвраты к отгрузкам прошлого периода: под вопросом выполнение плана ТОГО периода (задание 10, п.1)
             prior = plan_fact(month_from=r["prior_from"], month_to=r["prior_to"], db=db, filters={"region": region})
             pr = next((x for x in prior.rows if x.get("region") == region), None)
@@ -300,8 +300,8 @@ def plan_to_date(p: Period, cfg: dict[str, Any], db: Path | None) -> dict[str, A
                     "plan": pr["plan"],
                     "fact": pr["fact"],
                     "pct": pr["pct"],
-                    "returns_of_shipments": pr["returns_of_shipments"],
-                    "pct_net_shipments": pr["pct_net_shipments"],
+                    "returns_of_shipments": pr.get("returns_of_shipments", 0.0),
+                    "pct_net_shipments": pr.get("pct_net_shipments", pr["pct"]),
                     "passport": prior.passport,
                 }
         rows.append(row)

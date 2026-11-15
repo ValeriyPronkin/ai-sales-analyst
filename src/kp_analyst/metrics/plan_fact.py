@@ -161,7 +161,8 @@ def _returns_caveats(
             )
             pr = next((x for x in prior.rows if (x.get(by) if by else None) == (name if by else None)), None)
             tail = (
-                f": план {span} — {_p(pr['pct'])} % по отгрузкам, без вернувшихся — {_p(pr['pct_net_shipments'])} %"
+                f": план {span} — {_p(pr['pct'])} % по отгрузкам, без вернувшихся — "
+                f"{_p(pr.get('pct_net_shipments', pr['pct']))} %"
                 if pr
                 else ""
             )
@@ -485,6 +486,16 @@ def plan_fact(
             }
         )
     caveats += _returns_caveats(rows, by, path, flt, months, _prior_depth)
+    share = load_dictionaries().returns_note_share
+    for r in rows:
+        # «без вернувшихся отгрузок» — только где их заметно: иначе модель путала это число с «по отгрузкам»
+        if float(r["returned_later"]) < share * float(r["fact"] or 0) or not r["fact"]:
+            for k in ("returns_of_shipments", "returned_later", "pct_net_shipments"):
+                r.pop(k, None)
+        # то же для возвратов к отгрузкам раньше периода: мелкие модель называла «возвратами прошлого месяца»
+        if float(r["returns_prior"]) < share * float(r["fact"] or 0) or not r["fact"]:
+            for k in ("returns_prior", "prior_from", "prior_to"):
+                r.pop(k, None)
     if to_date:
         day = dt.date.fromisoformat(to_date)
         elapsed, days = day.day, calendar.monthrange(day.year, day.month)[1]
