@@ -32,6 +32,7 @@ def test_standing_question_gets_three_measures(tmp_path: Path, clean_db: Path) -
 
     assert standing_question("Самара в минусе?") and standing_question("Кто у нас отстаёт?")
     assert not standing_question("Самара в минусе к прошлому году?")  # мерка названа — подсказка не нужна
+    assert not standing_question("Почему Самара с лета просела?")  # разбор причины за период — не «в минусе ли»
     agent, mock = make_agent(
         tmp_path, clean_db, scripted(tool_call({"filters": {"region": "Альфа"}}), text("Альфа — 1 300 ₽."))
     )
@@ -61,3 +62,14 @@ def test_summary_passports_have_no_repeats(tmp_path: Path, monkeypatch) -> None:
     assert len({(n["period"], n["value"]) for n in d["numbers"]}) == len(d["numbers"])  # одинаковых строк нет
     plan = d["numbers"][0]
     assert "возвраты" in plan["value"] and "за вычетом" in plan["value"]  # паспорт плана — с суммой возвратов
+
+
+def test_quality_banner_endpoint(clean_db: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from kp_analyst.app import app
+
+    r = TestClient(app).get("/quality")
+    assert r.status_code == 200
+    q = r.json()
+    assert q["classes"] == len(q["items"]) and all({"label", "rows", "findings"} <= set(x) for x in q["items"])

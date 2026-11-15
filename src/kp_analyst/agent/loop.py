@@ -814,8 +814,20 @@ STANDING_HINT = (
 )
 
 
+WHY_OR_PERIOD = re.compile(
+    r"почему|из-за\s+чего|отчего|за\s+сч[её]т|\bс\s+(?:лета|весны|осени|зимы|начала|январ|феврал|март|апрел|ма[яй]|июн|июл"
+    r"|август|сентябр|октябр|ноябр|декабр)",
+    re.IGNORECASE,
+)
+
+
 def standing_question(question: str) -> bool:
-    return bool(STANDING_WORDS.search(question)) and not MEASURE_WORDS.search(question)
+    """«Самара в минусе?» — да; «Почему Самара с лета просела?» — нет: это разбор причины за названный период."""
+    return (
+        bool(STANDING_WORDS.search(question))
+        and not MEASURE_WORDS.search(question)
+        and not WHY_OR_PERIOD.search(question)
+    )
 
 
 def not_computed_refusal(question: str) -> str | None:

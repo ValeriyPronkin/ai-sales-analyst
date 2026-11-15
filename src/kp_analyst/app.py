@@ -57,6 +57,20 @@ def ask(req: AskRequest) -> dict[str, Any]:
         raise HTTPException(422, f"контекст не принят: {exc}") from exc
 
 
+@app.get("/quality")
+def quality() -> dict[str, Any]:
+    """Плашка «Качество данных» (кадр 1): классы находок сборки — что найдено автоматически и что с этим сделано."""
+    if not clean_db_path().exists():
+        raise HTTPException(503, "нет данных: сначала `make build`")
+    from kp_analyst.etl.dq_report import summary as dq_summary
+
+    rows = [
+        {"class": c, "label": label, "rows": n, "findings": k}
+        for c, label, n, _amount, _share, k in dq_summary(clean_db_path())
+    ]
+    return {"classes": len(rows), "rows": sum(r["rows"] for r in rows), "items": rows}
+
+
 @app.get("/summary")
 def summary(week: str | None = None, refresh: bool = False) -> dict[str, Any]:
     """Сводка недели (I-16): week — любой день недели (ГГГГ-ММ-ДД), по умолчанию — последняя неделя данных."""

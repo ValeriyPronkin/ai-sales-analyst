@@ -66,6 +66,13 @@
   pre { background: var(--code); padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12.5px;
         white-space: pre-wrap; }
   .wait { color: var(--muted); }
+  .quality { margin: -12px 0 16px; font-size: 14px; border: 0; padding: 0; }
+  .quality summary { font-weight: 400; color: var(--warn); background: var(--warn-bg); border-radius: 8px;
+                     padding: 4px 10px; display: inline-block; }
+  .quality ul { margin: 6px 0 0; padding-left: 22px; color: var(--muted); }
+  .prod { margin-top: 8px; font-size: 13px; color: var(--muted); border-top: 0; padding-top: 0; }
+  .prod summary { font-weight: 400; font-size: 13px; }
+  .prod pre { font-size: 11.5px; line-height: 1.35; }
   .weekly { display: flex; gap: 6px; align-items: center; }
   .weekly input { font: inherit; font-size: 13px; color: var(--text); background: var(--card);
                   border: 1px solid var(--line); border-radius: 8px; padding: 3px 6px; }
@@ -78,6 +85,7 @@
 <main>
   <h1>ИИ-аналитик продаж</h1>
   <div class="sub" id="health">Проверяю сервис…</div>
+  <details class="quality" id="quality" hidden><summary id="quality-title"></summary><ul id="quality-list"></ul></details>
 
   <div id="results"></div>
 
@@ -95,6 +103,18 @@
       <span class="weekly"><input type="date" id="week" title="любой день недели; пусто — последняя неделя данных">
       <button type="button" id="weekly">Сводка недели</button>
       <button type="button" id="reset">Новый разговор</button></span></div>
+    <details class="prod"><summary>Как это работает в проде и сколько стоит</summary>
+<pre>Учётная система ─┐
+CRM ─────────────┤                       контур заказчика или облако РФ
+Склад (Ижевск) ──┼─► коннекторы ─► чистка и проверки ─► витрина
+План финансов ───┘   только чтение   (дубли, масштаб,       │
+                                      пропуски, единицы)      ▼
+   вопрос ─► модель выбирает расчёт ─► расчёт кодом ─► проверка чисел
+             (GigaChat-2-Pro, РФ)                          │
+                       ответ + «Считал так» ◄──────────────┘</pre>
+      <div><b>≈ 47 тыс. ₽ в месяц</b> (сервер, модель, сопровождение) против 174–205 тыс. ₽ ручной отчётности сейчас ·
+      окупаемость внедрения ≈ 6 мес · модель — 4,4 ₽ за вопрос (замер 15.11). Расчёт — <code>docs/economics.md</code>.</div>
+    </details>
   </div>
 </main>
 <script>
@@ -302,6 +322,15 @@ $("examples").addEventListener("click", (e) => {
 // /?q=вопрос — задать сразу (ссылка на вопрос, запись демо)
 const preset = new URLSearchParams(location.search).get("q");
 if (preset) ask(preset);
+
+// Плашка «Качество данных» (кадр 1): что найдено и исправлено при сборке — автоматически
+fetch("/quality").then((r) => r.ok ? r.json() : null).then((q) => {
+  if (!q) return;
+  $("quality-title").textContent = `Качество данных: найдено автоматически ${q.classes} видов проблем, ` +
+    `${Number(q.rows).toLocaleString("ru-RU")} строк — исправлено или учтено в ответах`;
+  $("quality-list").innerHTML = q.items.map((x) => `<li>${esc(x.label)} — ${x.rows ? Number(x.rows).toLocaleString("ru-RU") + " строк" : x.findings + " случ."}</li>`).join("");
+  $("quality").hidden = false;
+}).catch(() => {});
 
 fetch("/health").then((r) => r.json()).then((h) => {
   const data = h.data_ready ? "данные загружены" : "данных нет — выполните make build";
