@@ -790,6 +790,57 @@ def future_plan_month(question: str, assumption: MonthAssumption | None) -> str 
     return assumption.absent if assumption.absent in months else None
 
 
+CAN_DO = (
+    "Могу посчитать: выручку и её изменение по регионам, категориям, каналам, товарам, клиентам и менеджерам "
+    "(по месяцам и по дням), выполнение плана, возвраты, клиентов, тоннаж, концентрацию, полноту выгрузки."
+)
+NO_TOOL_TEXT = "Подходящего расчёта для этого вопроса у меня нет — ничего не считал, чтобы не выдумывать. " + CAN_DO
+COMPUTED_WORDS = re.compile(
+    r"выручк|продаж|продал|наторгов|план|возврат|клиент|менеджер|тоннаж|вес|оборот|заказ|чек", re.IGNORECASE
+)
+
+
+# «Самара в минусе?», «кто отстаёт?», «проседаем?» без мерки — не только месяц к месяцу (задание 12, п.1)
+STANDING_WORDS = re.compile(
+    r"в\s+минус|в\s+плюс|отста[её]|отстаю|просел|проседа|как\s+(?:у\s+\w+\s+)?дела", re.IGNORECASE
+)
+MEASURE_WORDS = re.compile(
+    r"к\s+прошл|по\s+сравнению|чем\s+в|план|год\s+назад|к\s+году|к\s+сентябр|к\s+октябр", re.IGNORECASE
+)
+STANDING_HINT = (
+    "В вопросе «в минусе / отстаёт / проседает» без мерки. Оцени тремя мерками: выполнение плана месяца к "
+    "последнему дню данных (plan_fact с date_to, за вычетом возвратов), к тому же периоду прошлого года и к прошлому "
+    "месяцу. Если по одной мерке «нет», а по другой «да» — назови все три, первой — план."
+)
+
+
+WHY_OR_PERIOD = re.compile(
+    r"почему|из-за\s+чего|отчего|за\s+сч[её]т|\bс\s+(?:лета|весны|осени|зимы|начала|январ|феврал|март|апрел|ма[яй]|июн|июл"
+    r"|август|сентябр|октябр|ноябр|декабр)",
+    re.IGNORECASE,
+)
+
+
+def standing_question(question: str) -> bool:
+    """«Самара в минусе?» — да; «Почему Самара с лета просела?» — нет: это разбор причины за названный период."""
+    return (
+        bool(STANDING_WORDS.search(question))
+        and not MEASURE_WORDS.search(question)
+        and not WHY_OR_PERIOD.search(question)
+    )
+
+
+def not_computed_refusal(question: str) -> str | None:
+    """Вопрос только о показателе, который не считается (скидка, цена за единицу, маржа), — отказ сразу, с полями
+    выгрузки и «что могу» (задание 12, п.1: раньше модель перебирала инструменты до лимита)."""
+    if COMPUTED_WORDS.search(question):
+        return None  # в вопросе есть и то, что считаем, — решает модель
+    hits = [(k, v) for k, v in load_dictionaries().not_computed.items() if re.search(k, question, re.IGNORECASE)]
+    if not hits:
+        return None
+    return "Понял как: показатель, который я пока не считаю.\n\n" + " ".join(v for _k, v in hits) + " " + CAN_DO
+
+
 # «Что мне важно знать, а я не спросил?», «на что обратить внимание?», «что странного в цифрах?» — открытый вопрос
 # директора: отвечаем тремя главными пунктами сводки недели, а не переспросом (задание 11, п.3)
 OPEN_QUESTION = re.compile(
@@ -841,7 +892,7 @@ def weekly_brief(question: str) -> AskResult | None:
         "",
         "ok",
         "\n".join(parts),
-        [x["passport"] for x in r.get("passports", [])],
+        [x["passport"] for x in r.get("passports_full", [])],
         trace=["Сводка недели: три главных пункта выбраны кодом по деньгам и срочности (D-71)"],
     )
 
@@ -1610,6 +1661,16 @@ class Agent:
         return result
 
     def _ask(self, qid: str, question: str, ctx: dict[str, Any] | None, started: float) -> AskResult:
+        refusal = not_computed_refusal(question)
+        if refusal:
+            return AskResult(
+                qid,
+                "ok",
+                refusal,
+                trace=["Показатель не считается: отказ кодом, без перебора инструментов (задание 12)"],
+                seconds=round(self.clock() - started, 2),
+                model=served_model(self.llm.provider_cfg),
+            )
         if ctx is None and OPEN_QUESTION.search(question):
             brief = weekly_brief(question)
             if brief:
@@ -1684,6 +1745,8 @@ class Agent:
         season = None if assumption or (ctx or {}).get("compare") else season_hint(question, cov_from, cov_to)
         if season:
             messages.append({"role": "system", "content": season})
+        if standing_question(question):
+            messages.append({"role": "system", "content": STANDING_HINT})
         payloads: list[dict[str, Any]] = []
         passports: list[dict[str, Any]] = []
         self._trace: list[str] = []
@@ -1751,6 +1814,10 @@ class Agent:
             # ключ только в заголовке запроса, а в сообщениях httpx — URL и код ответа.
             result = AskResult(qid, "error", f"Модель недоступна: {type(exc).__name__}: {str(exc)[:200]}", passports)
 
+        if result is None and not any(p.get("outcome") == "ok" for p in passports):
+            # ни одного расчёта до лимита — подходящего инструмента нет: честный отказ, а не «не досчитано»
+            result = AskResult(qid, "no_answer", NO_TOOL_TEXT, passports)
+            last_text = ""
         if result is None:
             note = "Не досчитано: упёрлись в лимит шагов или времени (D-23)."
             if passports:

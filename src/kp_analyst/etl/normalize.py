@@ -100,6 +100,7 @@ class Dictionaries:
     caveat_min_share: float = 0.01  # П-9: порог оговорок в тексте ответа, доля итога среза
     churn_window_months: int = 3  # П-21: «ушёл» — нет покупок столько месяцев (I-09: окно — параметр)
     returns_note_share: float = 0.05  # D-72: возвраты больше этой доли отгрузок — оговорка о плане периода
+    not_computed: dict[str, str] = field(default_factory=dict)  # задание 12: показатель → поля выгрузки
     mass_units: dict[str, float] = field(default_factory=dict)  # П-16: единица → множитель к кг
     pack_units: tuple[str, ...] = ()
     weight_grams_above: float = 20.0
@@ -157,6 +158,7 @@ def load_dictionaries(path: Path | None = None) -> Dictionaries:
         caveat_min_share=float(answer.get("caveat_min_share", 0.01)),
         churn_window_months=int(answer.get("churn_window_months", 3)),
         returns_note_share=float(answer.get("returns_note_share", 0.05)),
+        not_computed={str(k): str(v) for k, v in (answer.get("not_computed") or {}).items()},
         mass_units={str(k): float(v) for k, v in raw.get("tonnage", {}).get("mass_units", {}).items()},
         pack_units=tuple(str(u) for u in raw.get("tonnage", {}).get("pack_units", [])),
         weight_grams_above=float(raw.get("tonnage", {}).get("grams_above", 20)),

@@ -23,10 +23,18 @@
 1. Развернуть (Python 3.11+, [uv](https://docs.astral.sh/uv/), `make`; подробно — «Запуск с нуля» ниже):
 
    ```sh
+   make setup              # один раз после клона: зависимости и git-хуки (build и run ставят зависимости и сами)
    cp .env.example .env    # впишите DEEPSEEK_API_KEY; без ключа раскомментируйте строку KP_PROVIDER=mock
-   make build              # собрать build/clean.db из task/data/sales.db, ~5 с
-   make run                # сервис на http://localhost:8000 (другой порт: make run PORT=8777)
+   make build              # собрать build/clean.db из task/data/sales.db, ~5–10 с
+   make run                # сервис на http://localhost:8000; другой порт — make run PORT=8777 или PORT=8777 make run
    ```
+
+   Остановить сервис — Ctrl+C. Если запускали в фоне — остановите процесс, который слушает порт:
+   `kill $(lsof -ti tcp:8000 -sTCP:LISTEN)` (PID самого `make` останавливает не всё).
+
+   Без ключа (mock) — проверка целиком: `make build` → `make run` → `curl http://localhost:8000/health` (ждём
+   `"data_ready":true`, `"provider":"mock"`) → один `/ask` из раздела «Запуск с нуля» → `curl http://localhost:8000/summary`
+   (сводка недели, ~10 с).
 
 2. Открыть **http://localhost:8000** (или ваш `PORT`) и задать вопросы по очереди (ответ — 5–25 с). Без браузера —
    `curl` из раздела «Запуск с нуля» ниже, там же — как передать уточнение через API.
@@ -63,6 +71,8 @@
 | [`config/`](config/) | словари синонимов, пороги, модели, цены, лимиты |
 | [`docs/economics.md`](docs/economics.md) | стоимость в месяц против ручной отчётности, с допущениями |
 | [`docs/summary/`](docs/summary/) | сводки недели целиком и их приёмка |
+| [`docs/ONE_PAGER.md`](docs/ONE_PAGER.md) | описание на одну страницу по пунктам брифа |
+| [`docs/VIDEO.md`](docs/VIDEO.md) | сценарий видео по кадрам и сухие прогоны |
 | «Ограничения» (ниже) | заглушки и что будет в проде |
 
 ## Запуск с нуля
@@ -78,8 +88,9 @@
 3. **Запуск:**
 
    ```sh
-   make build    # собрать build/clean.db из task/data/sales.db (~5 с)
-   make run      # поставить зависимости и поднять сервис; другой порт — make run PORT=8777
+   make setup    # один раз: зависимости и git-хуки (pre-commit — gitleaks)
+   make build    # собрать build/clean.db из task/data/sales.db (~5–10 с)
+   make run      # поднять сервис; другой порт — make run PORT=8777; остановить — Ctrl+C
    ```
 
 4. Откройте **http://localhost:8000**, задайте вопрос, например «Сколько Самара наторговала в марте 2026?».
@@ -143,7 +154,11 @@ python3 -c 'import json; print(json.dumps({"question": "А по Ижевску?"
 
 - На странице — кнопка «Сводка недели» (дата рядом — любой день нужной недели; пусто — последняя неделя данных).
   В «Считал так» у каждого расчёта — тот же вопрос для чата, кнопкой «спросить в чате».
-- `make summary WEEK=2026-10-25` (без модели: `NO_LLM=1`) или `GET /summary?week=2026-10-25`.
+- `make summary WEEK=2026-10-25` — печатает сводку markdown в stdout. Без модели — `NO_LLM=1`: пункты остаются
+  текстом кода («пунктов словами модели: 0 из 3»), и это нормально — числа и выбор пунктов те же.
+- `GET /summary?week=2026-10-25` — JSON: текст в `markdown`, плюс `top` (три пункта), `passports` («Считал так»),
+  `incomplete`, `seconds`, `cost_rub`. Первая сборка недели — ~10–17 с, дальше из кэша. Без `week` берётся последняя
+  неделя данных; если данные кончаются раньше воскресенья — она неполная, сравнения по тем же дням.
 - Числа и выбор пунктов — код; модель только переписывает пункт словами, проверка чисел — как у ответов.
   Пороги — `config/summary.toml`. Пример трёх сводок и приёмка — `docs/summary/2026-11-14.md`.
 
@@ -175,7 +190,7 @@ make eval ONLY=O-01    # один кейс
 
 | Команда | Что делает |
 |---|---|
-| `make check` | линт, типы, тесты, сверка заглушек и `THIRD_PARTY.md`, gitleaks |
+| `make check` | линт, типы, тесты, сверка заглушек и `THIRD_PARTY.md`, gitleaks (нужен в `PATH`); ~7 мин, из них тесты ~6 — это не зависание |
 | `make smoke` | собрать образ, поднять, проверить `/health`; если данные есть — `/ask` на mock |
 | `make eval` | прогон кейсов `eval/cases.toml` через агента, отчёт `build/eval/latest.json` |
 | `make setup` | первый запуск после клона: зависимости и git-хуки из `.githooks` (pre-commit — gitleaks, pre-push — запрет push в `main` и `master`) |

@@ -149,6 +149,87 @@ def passports(f: Facts) -> list[dict[str, Any]]:
     return out
 
 
+def _period_text(p: dict[str, Any]) -> str:
+    per = p.get("period") or {}
+    if per.get("date_from") and per.get("date_to"):
+        return f"{_ddmm(per['date_from'])}–{_ddmm(per['date_to'])}"
+    if per.get("date_to"):
+        return f"{per.get('month_from')} к {_ddmm(per['date_to'])}"
+    mf, mt = per.get("month_from"), per.get("month_to")
+    return str(mf) if mf == mt else f"{mf}–{mt}"
+
+
+def passport_digest(f: Facts, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """«Считал так» сводки для человека (задание 12, п.5): общий блок один раз — правила выручки, источник, оговорки
+    без повторов; дальше — число строкой: что · период · значение · тот же вопрос для чата; формула — только если она
+    другая, SQL — свёрнут."""
+    from kp_analyst.summary.render import pct, rub
+
+    first = next(x["passport"] for x in items if x["passport"].get("source"))
+    base_formula = next(
+        (x["passport"]["formula"] for x in items if x["passport"].get("metric") == "revenue"), first.get("formula")
+    )
+    caveats: list[str] = []
+    for x in items:
+        for c in x["passport"].get("caveats") or []:
+            if c not in caveats:
+                caveats.append(c)
+    seen = {base_formula}
+    numbers: list[dict[str, Any]] = []
+    for x in items:
+        p = x["passport"]
+        metric = p.get("metric")
+        if metric == "plan_fact":
+            pl = f.plan
+            value = (
+                f"отгружено {rub(pl['fact'])}, возвраты {rub(pl['returns'])}, за вычетом — {rub(pl['fact_net'])}: "
+                f"{pct(pl['pct_net'], False)} плана {rub(pl['plan'])}"
+            )
+        elif metric == "returns":
+            r = f.returns
+            value = f"{rub(r['amount'])} — {pct(r['pct'], False)} выручки {rub(r['revenue'])}"
+        else:
+            value = rub(float(p.get("total") or 0.0))
+        formula = p.get("formula")
+        same = next((n for n in numbers if n["period"] == _period_text(p) and n["value"] == value), None)
+        if same:
+            # тот же итог среза в другой разбивке (филиалы / категории / каналы) — одна строка, разбивки перечислены
+            dim = x["title"].split(":")[0].removeprefix("Выручка по ").strip()
+            same["title"] = same["title"].replace("Выручка по ", "Выручка по ", 1)
+            same.setdefault("also", []).append(dim)
+            continue
+        numbers.append(
+            {
+                "title": x["title"],
+                "period": _period_text(p),
+                "value": value,
+                "question": x["question"],
+                "formula": None if formula in seen else formula,
+                "sql": p.get("sql"),
+                "params": p.get("params"),
+            }
+        )
+        seen.add(formula)
+    for n in numbers:
+        also = n.pop("also", None)
+        if also:
+            head, _, kind = n["title"].partition(":")
+            n["title"] = f"{head}, {', '.join(also)}:{kind}"
+    src = first.get("source") or {}
+    return {
+        "common": {
+            "formula": base_formula,
+            "source": {
+                "db": src.get("db"),
+                "built_at": src.get("built_at"),
+                "exports": src.get("exports", []),
+            },
+            "caveats": caveats,
+        },
+        "numbers": numbers,
+    }
+
+
 def build_summary(
     week: str | None = None,
     *,
@@ -197,7 +278,8 @@ def build_summary(
             for c, it in zip(top, items, strict=True)
         ],
         "facts": facts.to_dict(),
-        "passports": passports(facts),
+        "passports": passport_digest(facts, passports(facts)),
+        "passports_full": passports(facts),  # для короткой сводки в чате (D-73)
         "cost_rub": cost,
         "model": model,
         "seconds": round(time.monotonic() - started, 2),
