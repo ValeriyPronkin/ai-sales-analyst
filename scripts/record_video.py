@@ -8,10 +8,11 @@
 человек перед запуском (`VIDEO_Q6`, D-27); в скрипте и в git его нет. Дубль длиннее 2:58 помечается «не годен» —
 резать нельзя, только переснять. Результат: `build/video/take-<время>.mp4` и журнал кадров `.json` рядом.
 
-Голос (задание 16, D-77): синтезируется до записи (`scripts/voice.py`, текст — `docs/VIDEO.md`); запись ждёт голос —
-кадр не кончается раньше, чем отзвучит его голос. После записи голос кладётся на фактическое время старта кадров
-одной дорожкой, видео копируется без перекодирования: `take-<время>-voice.mp4` рядом с немым. `VOICE=0` — без голоса;
-нет сети — немой дубль с предупреждением.
+Голос (D-77, D-78): фразы по шагам синтезируются до записи (`scripts/voice.py`, текст — `docs/VIDEO.md`); фраза шага
+стартует на шаге (вопрос, ответ, паспорт), пока модель думает — заполнители; шаг не кончается раньше своей фразы.
+После записи фразы кладутся на фактические таймкоды одной дорожкой, видео копируется без перекодирования:
+`take-<время>-voice.mp4` рядом с немым. Тишина > 2 с — дефект (журнал: `silence_max_s`, `silences`). `VOICE=0` — без
+голоса; нет сети — немой дубль с предупреждением.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ LIMIT_S = 178.0  # 2:58 — с запасом до 3:00 (бриф: до 3 мин
 SLOW_S = 25.0  # ответ дольше — титр «агент пересчитывает…», не прерываем
 TYPE_DELAY_MS = 35
 READ_S = 5.0
+READ_MIN_S = 2.0  # с голосом: показ ответа не короче этого и не короче фразы ответа
 W, H = 1440, 900
 
 FRAMES: list[dict[str, Any]] = [
@@ -144,7 +146,39 @@ def set_title(page: Any, text: str) -> None:
     )
 
 
-def wait_enabled(page: Any, button_id: str, title: str, limit_s: float = 150.0) -> float:
+class Narrator:
+    """Голос по шагам (D-78): фраза шага стартует, когда отзвучала прошлая; пока модель думает дольше фразы —
+    заполнители без чисел. Журнал (шаг, время от начала записи) — для сведения и подсчёта тишины."""
+
+    def __init__(self, page: Any, voice: dict[str, tuple[Path, float]] | None, rec_start: float) -> None:
+        self.page, self.voice, self.rec_start = page, voice or {}, rec_start
+        self.end = 0.0
+        self.events: list[tuple[str, float]] = []
+        self.fillers = [k for k in ("f1", "f2", "f3", "f4") if k in self.voice]
+        self.used = 0
+
+    def say(self, key: str) -> None:
+        if key not in self.voice:
+            return
+        self.hold(voice_mod.GAP_S)
+        now = time.monotonic()
+        self.events.append((key, round(now - self.rec_start, 2)))
+        self.end = now + self.voice[key][1]
+
+    def hold(self, extra: float = 0.0) -> None:
+        """Ждать, пока отзвучит текущая фраза (+ пауза): шаг не кончается раньше своего голоса."""
+        left = self.end + extra - time.monotonic()
+        if left > 0:
+            self.page.wait_for_timeout(int(left * 1000))
+
+    def fill(self) -> None:
+        """Модель ещё думает, а фраза кончилась — заполнитель (по кругу, если все прозвучали)."""
+        if self.fillers and time.monotonic() - self.end > 0.6:
+            self.say(self.fillers[self.used % len(self.fillers)])
+            self.used += 1
+
+
+def wait_enabled(page: Any, button_id: str, title: str, narr: Narrator, limit_s: float = 150.0) -> float:
     """Ждать, пока кнопка снова доступна (ответ пришёл). Дольше SLOW_S — титр «агент пересчитывает…»."""
     started = time.monotonic()
     slow_shown = False
@@ -157,20 +191,27 @@ def wait_enabled(page: Any, button_id: str, title: str, limit_s: float = 150.0) 
             slow_shown = True
         if waited > limit_s:
             return waited
+        narr.fill()
         page.wait_for_timeout(250)
 
 
-def ask(page: Any, question: str, title: str) -> float:
+def ask(page: Any, question: str, title: str, narr: Narrator, kq: str, ka: str) -> float:
+    narr.say(kq)  # фраза вопроса звучит под набор и ожидание ответа
     page.click("#question")
     page.keyboard.type(question, delay=TYPE_DELAY_MS)
     page.wait_for_timeout(300)
     page.click("#send")
     page.wait_for_timeout(200)
-    waited = wait_enabled(page, "send", title)
+    waited = wait_enabled(page, "send", title, narr)
     set_title(page, title)
     last = page.locator("#results .card").last
     last.scroll_into_view_if_needed()
-    page.wait_for_timeout(int(READ_S * 1000))
+    if narr.voice:
+        narr.say(ka)  # ответ на экране — фраза ответа; читать его зритель успевает, пока она звучит
+        page.wait_for_timeout(int(READ_MIN_S * 1000))
+        narr.hold(0.3)
+    else:
+        page.wait_for_timeout(int(READ_S * 1000))
     return waited
 
 
@@ -188,7 +229,7 @@ def set_note(page: Any, text: str | None) -> None:
     )
 
 
-def run_take(q6: str, base: str, voice: dict[int, tuple[Path, float]] | None = None) -> dict[str, Any]:
+def run_take(q6: str, base: str, voice: dict[str, tuple[Path, float]] | None = None) -> dict[str, Any]:
     from playwright.sync_api import sync_playwright
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -207,63 +248,75 @@ def run_take(q6: str, base: str, voice: dict[int, tuple[Path, float]] | None = N
         page.add_style_tag(content=VIDEO_CSS)
         page.wait_for_selector("#quality:not([hidden])", timeout=20000)
         take_start = time.monotonic()
+        narr = Narrator(page, voice, rec_start)
         for fr in FRAMES:
             t0 = time.monotonic()
             set_title(page, fr["title"])
             set_note(page, VOICE_NOTE if voice and fr["id"] == 1 else None)
             waits: list[float] = []
+            if fr.get("kind") == "prod":
+                narr.say("8")  # фраза кадра — сразу, под раскрытие блока: без паузы на стыке кадров
             if fr.get("reset"):
                 page.click("#reset")
                 page.wait_for_timeout(400)
             kind = fr.get("kind")
             if kind == "quality":
+                narr.say("1")
                 page.wait_for_timeout(3500)
                 page.click("#quality-title")
                 page.wait_for_timeout(5500)
                 page.click("#quality-title")
                 page.wait_for_timeout(600)
             elif kind == "summary":
+                narr.say("7q")
                 page.click("#weekly")
                 page.wait_for_timeout(200)
-                waits.append(wait_enabled(page, "weekly", fr["title"]))
+                waits.append(wait_enabled(page, "weekly", fr["title"], narr))
                 set_title(page, fr["title"])
                 card = page.locator("#results .card").last
                 card.scroll_into_view_if_needed()
-                page.wait_for_timeout(3000)
-                # прокрутка: таблица плана → «Главное»
+                narr.say("7a")
+                # прокрутка: таблица плана → «Главное»; с голосом паузы короче — их держит фраза
+                short = bool(narr.voice)
+                page.wait_for_timeout(2500 if short else 3000)
                 page.mouse.wheel(0, 420)
-                page.wait_for_timeout(5000)
+                page.wait_for_timeout(3500 if short else 5000)
                 page.mouse.wheel(0, 520)
-                page.wait_for_timeout(5000)
+                page.wait_for_timeout(2500 if short else 5000)
             elif kind == "prod":
                 page.click(".prod summary")
                 page.wait_for_timeout(300)
                 page.locator(".prod").scroll_into_view_if_needed()
-                page.wait_for_timeout(9000)
+                page.wait_for_timeout(3000 if narr.voice else 9000)
             else:
-                for q in fr["questions"]:
-                    waits.append(ask(page, q6 if q == "<VIDEO_Q6>" else q, fr["title"]))
+                qs = fr["questions"]
+                for i, q in enumerate(qs, 1):
+                    n = "" if len(qs) == 1 else str(i)
+                    text = q6 if q == "<VIDEO_Q6>" else q
+                    waits.append(ask(page, text, fr["title"], narr, f"{fr['id']}q{n}", f"{fr['id']}a{n}"))
                 if fr.get("passport"):
                     card = page.locator("#results .card").last
                     card.locator("details summary", has_text="Считал так").first.click()
                     page.wait_for_timeout(500)
                     page.mouse.wheel(0, 380)
-                    page.wait_for_timeout(4500)
-            if voice and fr["id"] in voice:
-                # запись ждёт голос: кадр не кончается раньше, чем отзвучит его голос (+ пауза)
-                left = t0 + voice[fr["id"]][1] + voice_mod.TAIL_S - time.monotonic()
-                if left > 0:
-                    page.wait_for_timeout(int(left * 1000))
+                    narr.say(f"{fr['id']}p")
+                    page.wait_for_timeout(2000 if narr.voice else 4500)
+            narr.hold(voice_mod.TAIL_S)  # кадр не кончается раньше своего голоса
             log["frames"].append(
                 {
                     "frame": fr["id"],
                     "start_s": round(t0 - rec_start, 2),
                     "seconds": round(time.monotonic() - t0, 1),
                     "waits": [round(w, 1) for w in waits],
-                    **({"voice_s": round(voice[fr["id"]][1], 1)} if voice and fr["id"] in voice else {}),
                 }
             )
         total = time.monotonic() - take_start
+        if voice:
+            t_from = round(take_start - rec_start, 2)
+            gaps = voice_mod.silences(narr.events, voice, t_from, t_from + total)
+            log["voice_events"] = narr.events
+            log["silences_plan"] = gaps  # по расписанию фраз; окончательно — по звуку после сведения
+            log["window_s"] = [t_from, round(t_from + total, 2)]
         page.wait_for_timeout(1500)
         video = page.video
         ctx.close()
@@ -299,10 +352,13 @@ def run_take(q6: str, base: str, voice: dict[int, tuple[Path, float]] | None = N
         log["video"] = str(mp4.relative_to(ROOT))
         if voice:
             voiced = OUT_DIR / f"take-{stamp}-voice.mp4"
-            starts = {f["frame"]: f["start_s"] for f in log["frames"]}
             try:
-                voice_mod.mix(mp4, starts, voice, voiced)
+                voice_mod.mix(mp4, narr.events, voice, voiced)
                 log["video_voice"] = str(voiced.relative_to(ROOT))
+                # тишина — по самому звуку: учитывает и паузы внутри файлов синтеза
+                real = voice_mod.audio_silences(voiced, *log["window_s"])
+                log["silences"] = real  # (начало, длина) пауз > 2 с
+                log["silence_max_s"] = max((g for _t, g in real), default=0.0)
             except (voice_mod.VoiceError, subprocess.CalledProcessError) as exc:
                 log["voice_error"] = str(exc)
     (OUT_DIR / f"take-{stamp}.json").write_text(json.dumps(log, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -317,8 +373,8 @@ def main() -> int:
     voice = None
     if os.environ.get("VOICE", "1") != "0":
         try:
-            voice = voice_mod.prepare([fr["id"] for fr in FRAMES])
-            print("голос: " + ", ".join(f"кадр {f} — {d:.1f} с" for f, (_p, d) in sorted(voice.items())))
+            voice = voice_mod.prepare()
+            print(f"голос: {len(voice)} фраз, {sum(d for _p, d in voice.values()):.1f} с")
         except voice_mod.VoiceError as exc:
             print(f"ВНИМАНИЕ: голоса не будет ({exc}) — пишу немой дубль", file=sys.stderr)
     port = free_port(int(os.environ.get("VIDEO_PORT", "8010")))
@@ -336,6 +392,13 @@ def main() -> int:
     print(f"дубль {log['take']}: {log['total_s']} с — {verdict}; {log.get('video', 'видео не записано')}")
     if voice:
         print(f"с голосом: {log.get('video_voice') or 'не сведено — ' + log.get('voice_error', '?')}")
+        if "silences" not in log:
+            print("тишина: не измерена (нет сведённого файла) — дубль с голосом не годен")
+            return 1
+        gaps = log["silences"]
+        mark = "ок" if not gaps else "ДЕФЕКТ — паузы " + ", ".join(f"{g} с на {t} с" for t, g in gaps)
+        print(f"тишина: максимум {log['silence_max_s']} с (> 2 с — дефект) — {mark}")
+        return 0 if log["fit"] and not gaps else 1
     return 0 if log["fit"] else 1
 
 
