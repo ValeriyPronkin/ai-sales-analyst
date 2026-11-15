@@ -74,7 +74,7 @@
   .prod summary { font-weight: 400; font-size: 13px; }
   .prod pre { font-size: 11.5px; line-height: 1.35; }
   .weekly { display: flex; gap: 6px; align-items: center; }
-  .weekly input { font: inherit; font-size: 13px; color: var(--text); background: var(--card);
+  .weekly select, .weekly input { font: inherit; font-size: 13px; color: var(--text); background: var(--card);
                   border: 1px solid var(--line); border-radius: 8px; padding: 3px 6px; }
   #weekly { padding: 4px 10px; font-size: 13px; }
   .pp .ask-chat { padding: 2px 8px; font-size: 12px; font-weight: 400; margin-left: 6px; }
@@ -100,7 +100,8 @@
       <button type="submit" id="send">Спросить</button>
     </form>
     <div class="convo"><span id="ctx">Новый разговор</span>
-      <span class="weekly"><input type="date" id="week" title="любой день недели; пусто — последняя неделя данных">
+      <span class="weekly"><select id="city" title="мой город: «мои клиенты» — по нему"><option value="">все города</option></select>
+      <input type="date" id="week" title="любой день недели; пусто — последняя неделя данных">
       <button type="button" id="weekly">Сводка недели</button>
       <button type="button" id="reset">Новый разговор</button></span></div>
     <details class="prod"><summary>Как это работает в проде и сколько стоит</summary>
@@ -282,7 +283,8 @@ async function ask(question) {
   const timer = setInterval(tick, 1000);
   $("send").disabled = true;
   try {
-    const resp = await fetch("/ask", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({question, context})});
+    const city = $("city").value || null;
+    const resp = await fetch("/ask", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({question, context, city})});
     const data = await resp.json();
     clearInterval(timer);
     if (!resp.ok) {
@@ -333,6 +335,11 @@ fetch("/quality").then((r) => r.ok ? r.json() : null).then((q) => {
 }).catch(() => {});
 
 fetch("/health").then((r) => r.json()).then((h) => {
+  // город пользователя: «мои клиенты / мои менеджеры» — по нему; выбор запоминается в браузере
+  let saved = ""; try { saved = localStorage.getItem("kp-city") || ""; } catch (e) {}
+  (h.regions || []).forEach((c) => { const o = document.createElement("option"); o.value = c; o.textContent = c; $("city").append(o); });
+  $("city").value = saved;
+  $("city").addEventListener("change", () => { try { localStorage.setItem("kp-city", $("city").value); } catch (e) {} });
   const data = h.data_ready ? "данные загружены" : "данных нет — выполните make build";
   const key = h.provider !== "mock" && !h.llm_key_present ? " · нет ключа модели в .env" : "";
   $("health").textContent = `Модель: ${h.model} · ${data}${key} · только чтение данных`;

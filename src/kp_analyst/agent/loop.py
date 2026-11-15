@@ -37,6 +37,7 @@ from kp_analyst.agent.question import (
     looks_like_followup,
     missing_years,
     month_from_context,
+    normalize_year_words,
     relative_period,
     season_hint,
 )
@@ -48,6 +49,8 @@ from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, MockProvider, RawD
 from kp_analyst.metrics.clients import CLIENT_DIMS, ClientsResult, count_clients
 from kp_analyst.metrics.compare import CompareResult, compare
 from kp_analyst.metrics.completeness import completeness
+from kp_analyst.metrics.discounts import FORMAT_PREFIX as DISCOUNT_FORMAT_PREFIX
+from kp_analyst.metrics.discounts import discount_stats
 from kp_analyst.metrics.managers import ManagersResult, list_managers
 from kp_analyst.metrics.plan_fact import PLAN_DIMS, PlanFactResult, plan_fact
 from kp_analyst.metrics.query import (
@@ -73,6 +76,7 @@ PLAN_TOOL = "plan_fact"
 CLIENTS_TOOL = "count_clients"
 MANAGERS_TOOL = "list_managers"
 COMPLETENESS_TOOL = "data_completeness"
+DISCOUNT_TOOL = "discount_stats"
 RETURNS_TOOL = "returns_breakdown"
 TONNAGE_TOOL = "query_tonnage"
 
@@ -237,6 +241,34 @@ TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": DISCOUNT_TOOL,
+            "description": (
+                "Скидки: средняя скидка по строкам и взвешенная по сумме (после приведения формата), доля строк со "
+                "скидкой, «сырое» среднее до приведения — итог и разбивка по измерению. Известная смена формата "
+                "записи скидки (доли вместо %) — в caveats: назови её первой, это не бизнес."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filters": {
+                        "type": "object",
+                        "description": "Фильтры: измерение → значение или список значений.",
+                        "properties": {d: _FILTER_VALUE for d in _DIM_LIST},
+                        "additionalProperties": False,
+                    },
+                    "by": {"type": "string", "enum": _DIM_LIST, "description": "Разбивка (одно измерение)."},
+                    "month_from": {"type": "string", "description": "Первый месяц, ГГГГ-ММ."},
+                    "month_to": {"type": "string", "description": "Последний месяц, ГГГГ-ММ."},
+                    "date_from": {"type": "string", "description": "Первый день, ГГГГ-ММ-ДД."},
+                    "date_to": {"type": "string", "description": "Последний день, ГГГГ-ММ-ДД."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": COMPLETENESS_TOOL,
             "description": (
                 "Полнота выгрузки: загружены ли все рабочие дни складов филиала (или склада) за период, пропуски, "
@@ -358,6 +390,7 @@ TOOL_NAMES = {
     RETURNS_TOOL,
     TONNAGE_TOOL,
     COMPLETENESS_TOOL,
+    DISCOUNT_TOOL,
 }
 
 SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьютора. Отвечаешь руководителям филиалов по-русски, коротко и по делу.
@@ -399,9 +432,12 @@ on_track).
 7. Возвраты (поле returns, returns_a/returns_b) не вычтены из выручки: если поле есть, назови их сумму за тот же \
 период и срез одной строкой; если поля нет — о возвратах не пиши. «Процент/доля возвратов» — returns.pct_of_revenue \
 (возвраты по дате возврата к выручке того же периода и среза) — назови базу. Коды причин (by_reason) называй \
-кодами как есть: их расшифровки в выгрузке нет.
+кодами как есть: их расшифровки в выгрузке нет. У крупнейших причин в разбивке по причинам есть detail: если код \
+новый (first_seen недавно) или это всплеск — сразу назови клиентов с городом (top_clients) и период отгрузок \
+(shipments_from..shipments_to); comment_in_export — комментарий в выгрузке, называй его так, а не расшифровкой кода.
 8. Первая строка ответа — «Понял как: <город или срез>, <период>, <показатель>». Если по вопросу нельзя понять, \
-что считать, — переспроси, не гадай.
+что считать, — переспроси, не гадай. Но вопрос о тенденции без периода («перестали», «стало меньше», «растёт ли») — \
+не переспрос: посчитай по месяцам за последние 6 месяцев данных (by month) и назови это допущение.
 9. Если дан контекст прошлого вопроса, а новый вопрос — уточнение («а по Казани?», «а в марте?»), меняй только \
 то, что названо в уточнении; остальное (город, период, показатель) бери из контекста.
 10. «Почему упало/выросло», «кто ушёл», «за счёт кого» — сначала compare_revenue по менеджерам или клиентам, \
@@ -420,7 +456,9 @@ on_track).
 13. «Её/его клиенты» про менеджера — cohort: {{filters: {{manager: …}}, month_from, month_to}} — те, кто покупал \
 через него в периоде; «ушли» — нет покупок у когорты в следующем периоде. Если в контексте есть cohort — \
 продолжай с ней (те же cohort и периоды) во всех вызовах, пока вопрос явно не меняет срез: «из ушедших», «они», \
-«их» — это клиенты когорты. Если cohort нет, «её/его» относится к focus из контекста.
+«их» — это клиенты когорты. Если cohort нет, «её/его» относится к focus из контекста. «Сколько теряем на этом / \
+на них / от этого» после вопроса об ушедших — это деньги ушедших клиентов (lost.a_per_month в месяц и lost.a за \
+период того же сравнения), а не focus.
 14. План и его выполнение — только plan_fact; сам план с фактом не сопоставляй. Если в результате есть versions \
 (несколько версий плана) — назови, какую версию взял (effective) и почему, и одной строкой выполнение по другой \
 версии (pct_if_used). Версии не складывай. outcome=forecast — месяц после конца данных: факта нет, назови план, \
@@ -595,6 +633,9 @@ PLAN_MGR_SAID = re.compile(
     r"по\s+менеджерам\s+план\w*[^.\n]{0,30}?нет",
     re.IGNORECASE,
 )
+
+
+FORMAT_SAID = re.compile(r"долей|доли\s+вместо|смена\s+формата|формат\w*\s+записи", re.IGNORECASE)
 
 
 def cut_sentences(text: str, pattern: re.Pattern[str]) -> str:
@@ -792,7 +833,7 @@ def future_plan_month(question: str, assumption: MonthAssumption | None) -> str 
 
 CAN_DO = (
     "Могу посчитать: выручку и её изменение по регионам, категориям, каналам, товарам, клиентам и менеджерам "
-    "(по месяцам и по дням), выполнение плана, возвраты, клиентов, тоннаж, концентрацию, полноту выгрузки."
+    "(по месяцам и по дням), выполнение плана, возвраты, скидки, клиентов, тоннаж, концентрацию, полноту выгрузки."
 )
 NO_TOOL_TEXT = "Подходящего расчёта для этого вопроса у меня нет — ничего не считал, чтобы не выдумывать. " + CAN_DO
 COMPUTED_WORDS = re.compile(
@@ -819,6 +860,20 @@ WHY_OR_PERIOD = re.compile(
     r"|август|сентябр|октябр|ноябр|декабр)",
     re.IGNORECASE,
 )
+
+
+# «мои клиенты», «мои менеджеры» (задание 13, п.6): город пользователя — из выбора в интерфейсе / параметра city
+MINE_WORDS = re.compile(
+    r"(?<![а-яё])(?:мо[иийяеё]|моих|моим|моими|моего|моей|моему|моём|моем)(?![а-яё])", re.IGNORECASE
+)
+MINE_HINT = (
+    "«Мои» в вопросе — филиал пользователя: {city}. Считай с фильтром region = {city} и назови это в «Понял как»."
+)
+MINE_NO_CITY = "«Мои» — город не выбран: считаю по всем филиалам. Выберите свой город вверху страницы."
+
+
+GROUP_REF = re.compile(r"(?<![а-яё])(?:этом|этого|этому|это|них|ними|им|их|этих|этим)(?![а-яё])", re.IGNORECASE)
+PERSON_REF = re.compile(r"(?<![а-яё])(?:её|ее|его|ей|ему|она|он)(?![а-яё])", re.IGNORECASE)
 
 
 def standing_question(question: str) -> bool:
@@ -1127,6 +1182,7 @@ METRIC_TEXT = {
     "returns": "возвраты",
     "tonnage": "тоннаж",
     "completeness": "полнота выгрузки",
+    "discount": "скидка",
 }
 # Метрики, которые может вернуть инструмент, — и только они допустимы в контексте разговора (Б-1, D-52)
 CONTEXT_METRICS = frozenset(METRIC_TEXT)
@@ -1566,6 +1622,48 @@ def data_today() -> str:
     )
 
 
+_PER_MONTH_TEXT = re.compile(r"\s*(?:₽|руб\.?|рублей)?\s*(?:в\s+месяц|/\s*мес\b|в\s+мес\.|ежемесячно)", re.IGNORECASE)
+RETRY_PER_MONTH = (
+    "«{num} в месяц» — это сумма за весь период, а не в месяц. Подпиши её как сумму за период или возьми значение "
+    "в среднем за месяц (поля *_per_month)."
+)
+
+
+def _split_sources(payloads: list[dict[str, Any]]) -> tuple[list[float], list[float]]:
+    """Числа результатов: в среднем за месяц (ключи с per_month) и все остальные."""
+    pm: list[float] = []
+    other: list[float] = []
+
+    def walk(v: Any, key: str = "") -> None:
+        if isinstance(v, bool) or v is None:
+            return
+        if isinstance(v, int | float):
+            (pm if "per_month" in key else other).append(abs(float(v)))
+        elif isinstance(v, dict):
+            for k, x in v.items():
+                walk(x, f"{key}.{k}" if "per_month" in key else str(k))
+        elif isinstance(v, list | tuple):
+            for x in v:
+                walk(x, key)
+
+    for p in payloads:
+        walk(p)
+    return pm, other
+
+
+def per_month_mislabel(text: str, payloads: list[dict[str, Any]]) -> str | None:
+    """Число с подписью «в месяц», которое совпадает только с суммой за период (задание 13, п.7)."""
+    pm, other = _split_sources(payloads)
+    if not pm:
+        return None  # в расчёте нет значений «в месяц» — сравнивать не с чем
+    for n in extract_numbers(text):
+        if not _PER_MONTH_TEXT.match(text[n.end : n.end + 16]):
+            continue
+        if unverified_numbers(n.raw, pm) and not unverified_numbers(n.raw, other):
+            return n.raw
+    return None
+
+
 def answer_issues(
     text: str,
     payloads: list[dict[str, Any]],
@@ -1625,6 +1723,10 @@ def answer_issues(
     no_data = unconfirmed_no_data(text, payloads)
     if no_data:
         prompts.append(RETRY_NO_DATA.format(claim=no_data))
+    wrong_unit = per_month_mislabel(text, payloads)
+    if wrong_unit:
+        prompts.append(RETRY_PER_MONTH.format(num=wrong_unit))
+        issues.append(f"сумма за период подписана «в месяц»: {wrong_unit}")
     claim = UNPROVEN_CLAIM.search(text)
     if claim:
         prompts.append(RETRY_CLAIM.format(claim=claim.group(0)))
@@ -1645,8 +1747,15 @@ class Agent:
         self.deadline_s = deadline_s
         self.clock = clock
 
-    def ask(self, question: str, question_id: str | None = None, context: dict[str, Any] | None = None) -> AskResult:
+    def ask(
+        self,
+        question: str,
+        question_id: str | None = None,
+        context: dict[str, Any] | None = None,
+        city: str | None = None,
+    ) -> AskResult:
         qid = question_id or uuid.uuid4().hex[:12]
+        self._city = city.strip() if city and city.strip() else None
         started = self.clock()
         try:
             ctx = clean_context(context)
@@ -1661,6 +1770,7 @@ class Agent:
         return result
 
     def _ask(self, qid: str, question: str, ctx: dict[str, Any] | None, started: float) -> AskResult:
+        question = normalize_year_words(question)  # «в марте двадцать пятого» — 2025 (задание 13, п.4)
         refusal = not_computed_refusal(question)
         if refusal:
             return AskResult(
@@ -1706,7 +1816,14 @@ class Agent:
             {"role": "user", "content": question},
         ]
         if ctx:
-            messages.append({"role": "system", "content": context_message(ctx)})
+            # «на этом / на них теряем» — о событии или группе, а не об одном клиенте: focus (для «её/его») не даём,
+            # иначе модель отвечала про главного падающего клиента вместо денег ушедших (задание 13, п.3)
+            model_ctx = (
+                {k: v for k, v in ctx.items() if k != "focus"}
+                if GROUP_REF.search(question) and not PERSON_REF.search(question)
+                else ctx
+            )
+            messages.append({"role": "system", "content": context_message(model_ctx)})
         if mres.hint:
             messages.append({"role": "system", "content": mres.hint})
         plan_by_manager = bool(_PLAN_WORD.search(question) and (_MANAGER_WORD.search(question) or manager_named))
@@ -1747,6 +1864,10 @@ class Agent:
             messages.append({"role": "system", "content": season})
         if standing_question(question):
             messages.append({"role": "system", "content": STANDING_HINT})
+        mine = MINE_WORDS.search(question)
+        city = getattr(self, "_city", None)
+        if mine and city:
+            messages.append({"role": "system", "content": MINE_HINT.format(city=city)})
         payloads: list[dict[str, Any]] = []
         passports: list[dict[str, Any]] = []
         self._trace: list[str] = []
@@ -1837,15 +1958,25 @@ class Agent:
         if plan_by_manager and result.status in ("ok", "unverified"):
             # строку пишет код — та же мысль от модели не повторяется (08, п.4, D-65)
             result.answer = PLAN_BY_MANAGER_LINE + "\n" + cut_sentences(result.answer, PLAN_MGR_SAID)
+        fmt = next(
+            (c for p in payloads for c in p.get("caveats", []) if str(c).startswith(DISCOUNT_FORMAT_PREFIX)), None
+        )
+        if fmt and result.status in ("ok", "unverified"):
+            # известный сбой поля — первым (задание 13, п.2): строку пишет код, та же мысль модели вырезается
+            short = fmt.split(" — ")[0].replace(f"{DISCOUNT_FORMAT_PREFIX}: ", "")
+            line = f"Сначала о данных: {short} — это смена формата записи, а не бизнес; значения приведены."
+            result.answer = line + "\n" + cut_sentences(result.answer, FORMAT_SAID)
         plan_alt = next((p["assumption"] for p in payloads if p.get("assumption")), None)
         if plan_alt and result.status in ("ok", "unverified"):
             # плана за период вопроса нет — взят ближайший год с планом; допущение пишет код (П-8, D-58)
             result.answer = plan_alt + "\n" + result.answer
-        if absent and result.status in ("ok", "unverified"):
+        if absent and result.status in ("ok", "unverified") and passports:
             # месяца нет в последнем году выгрузки — допущение о годе пишет код, первой строкой (O-11, D-47)
             result.answer = absent + "\n" + result.answer
         if res.assumptions:
             result.answer = "\n".join(res.assumptions) + "\n" + result.answer
+        if mine and not city and result.status in ("ok", "unverified"):
+            result.answer = MINE_NO_CITY + "\n" + result.answer
         regions = ((result.understood or {}).get("filters") or {}).get("region") or []
         city = regions[0] if len(regions) == 1 else None
         result.answer = GENDER_MARK.sub("", self.llm.guard.pseudonymizer.reveal(result.answer, city))
@@ -1896,6 +2027,23 @@ class Agent:
                         "caveats": rr.caveats,
                     }
                 )
+                passports.append(hp)
+                self._trace.append(trace_line(hp))
+            elif name == DISCOUNT_TOOL:
+                args = tool_args(fn.get("arguments"))
+                unknown = set(args) - {"filters", "by", "month_from", "month_to", "date_from", "date_to"}
+                if unknown:
+                    raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
+                ds = discount_stats(
+                    filters=args.get("filters") or None,
+                    by=args.get("by") or None,
+                    month_from=args.get("month_from") or None,
+                    month_to=args.get("month_to") or None,
+                    date_from=args.get("date_from") or None,
+                    date_to=args.get("date_to") or None,
+                )
+                payload = {"tool": DISCOUNT_TOOL, **ds.payload()}
+                hp = {**ds.passport, "outcome": ds.outcome}
                 passports.append(hp)
                 self._trace.append(trace_line(hp))
             elif name == COMPLETENESS_TOOL:

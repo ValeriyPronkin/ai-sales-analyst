@@ -42,6 +42,7 @@ from typing import Any
 from kp_analyst.config import REPO_ROOT
 from kp_analyst.detectors.dangling import code_hint, code_regions, suggest
 from kp_analyst.detectors.gaps import find_gaps
+from kp_analyst.detectors.open_period import find_open_tail
 from kp_analyst.detectors.returns_spike import ALL as ALL_SLICE
 from kp_analyst.detectors.returns_spike import find_spikes
 from kp_analyst.detectors.scale import detect_and_fix
@@ -714,6 +715,35 @@ def build(sources: list[Path], out: Path, dicts: Dictionaries | None = None) -> 
                 for r in returns.values()
             ],
         )
+        # Незакрытый период (задание 13): по уже записанным продажам и возвратам — только находка
+        tail = find_open_tail(
+            db.execute(
+                "SELECT order_date, CAST(status AS TEXT), COUNT(*) FROM sales WHERE in_revenue = 1 "
+                "AND status IS NOT NULL AND order_date IS NOT NULL GROUP BY 1, 2"
+            ).fetchall(),
+            dict(
+                db.execute(
+                    "SELECT CAST(s.status AS TEXT), COUNT(*) FROM returns r JOIN (SELECT DISTINCT order_id, status "
+                    "FROM sales) s ON s.order_id = r.order_id GROUP BY 1"
+                ).fetchall()
+            ),
+        )
+        if tail:
+            amount = db.execute(
+                "SELECT COALESCE(SUM(amount), 0) FROM sales WHERE in_revenue = 1 AND CAST(status AS TEXT) = ? "
+                "AND order_date BETWEEN ? AND ?",
+                (tail.status, tail.date_from, tail.date_to),
+            ).fetchone()[0]
+            for month in _months(tail.date_from, tail.date_to):
+                findings.add_many(
+                    "open_period",
+                    tail.lines,
+                    float(amount),
+                    field_name="status",
+                    value=tail.status,
+                    period=month,
+                    note=f"{tail.date_from}..{tail.date_to}|{tail.share_tail}|{tail.share_usual}",
+                )
         db.executemany("INSERT INTO dq_findings VALUES (?,?,?,?,?,?,?,?,?)", findings.rows())
         db.executemany(
             "INSERT INTO plan VALUES (?,?,?,?,?,?,?,?,?,?)",

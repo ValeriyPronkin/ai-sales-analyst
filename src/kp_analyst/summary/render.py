@@ -378,6 +378,13 @@ def render(f: Facts, items: list[str]) -> str:
         head += f" · неделя неполная: {p.days} дн. из 7, сравнения — по тем же {p.days} дням"
     lines.append(head)
     for w in f.warning:
+        if w["kind"] == "open":
+            lines.append(
+                f"⚠ Период не закрыт: с {day(w['date_from'])} {pct(w['share_tail_pct'], False)} строк — в статусе, "
+                f"который обычно у {pct(w['share_usual_pct'], False)} (похоже, заказы ещё не отгружены, "
+                f"{rub(w['amount'])}): последний месяц сравнивать с прошлыми рано."
+            )
+            continue
         what = "не загружен" if w["kind"] == "gap" else "загружен не до конца"
         lines.append(
             f"⚠ Склад {w['warehouse']} {what}: {day(w['date_from'])}–{day(w['date_to'], True)} — его цифры занижены"

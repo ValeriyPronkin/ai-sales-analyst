@@ -128,6 +128,27 @@ def data_warning(conn: sqlite3.Connection, p: Period) -> list[dict[str, Any]]:
     for g in find_gaps({"warehouse": w, "order_date": d} for w, d in rows):
         if g.date_to >= start and g.date_from <= p.end:
             out.append({"kind": "gap", "warehouse": g.warehouse, "date_from": g.date_from, "date_to": g.date_to})
+    # незакрытый конец выгрузки (задание 13): «открытый» статус копится в последние дни
+    try:
+        op = conn.execute("SELECT value, note, amount FROM dq_findings WHERE class = 'open_period' LIMIT 1").fetchone()
+    except sqlite3.OperationalError:  # база без находок сборки (синтетика)
+        op = None
+    if op:
+        span, share_tail, share_usual = [*op[1].split("|"), "", ""][:3]
+        o_from, o_to = span.split("..")
+        if o_to >= start and o_from <= p.end:
+            out.append(
+                {
+                    "kind": "open",
+                    "warehouse": None,
+                    "status": op[0],
+                    "date_from": o_from,
+                    "date_to": o_to,
+                    "share_tail_pct": round(float(share_tail) * 100, 1),
+                    "share_usual_pct": round(float(share_usual) * 100, 1),
+                    "amount": round(float(op[2] or 0), 2),
+                }
+            )
     # склад отстаёт: его последний день раньше последнего рабочего дня остальных складов
     last_by = dict(
         conn.execute(
@@ -774,7 +795,7 @@ def collect(week: str | None = None, db: Path | None = None, cfg: dict[str, Any]
     conn = _connect(db or clean_db_path())
     try:
         warn = data_warning(conn, p)
-        affected = sorted(_regions_of_warehouses(conn, {w["warehouse"] for w in warn}, p))
+        affected = sorted(_regions_of_warehouses(conn, {w["warehouse"] for w in warn if w["warehouse"]}, p))
         changes = week_changes(conn, p, cfg, db)
         clients = clients_facts(conn, p, cfg)
         managers = managers_facts(conn, p, cfg)

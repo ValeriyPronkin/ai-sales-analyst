@@ -15,6 +15,7 @@ from kp_analyst.agent.loop import (
     COMPLETENESS_TOOL,
     CONTEXT_DROPPED,
     CONTEXT_METRICS,
+    DISCOUNT_TOOL,
     MANAGERS_TOOL,
     PLAN_TOOL,
     RETURNS_TOOL,
@@ -36,6 +37,7 @@ FIRST: dict[str, tuple[str, dict[str, Any], str]] = {
     CLIENTS_TOOL: ("clients", {}, "Клиенты посчитаны."),
     MANAGERS_TOOL: ("managers", {}, "Менеджеры посчитаны."),
     TONNAGE_TOOL: ("tonnage", {"month_from": "2025-01", "month_to": "2025-02"}, "Тоннаж посчитан."),
+    DISCOUNT_TOOL: ("discount", {"by": "region", "month_from": "2025-01", "month_to": "2025-02"}, "Скидки посчитаны."),
     COMPLETENESS_TOOL: (
         "completeness",
         {"filters": {"region": "Альфа"}, "date_from": "2025-02-03", "date_to": "2025-02-09"},

@@ -25,6 +25,12 @@ def provider_name() -> str | None:
     return os.environ.get("KP_PROVIDER") or None
 
 
+def _regions() -> list[str]:
+    from kp_analyst.etl.normalize import load_dictionaries
+
+    return sorted(set(load_dictionaries().regions.values()))
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     """Сервис жив и конфиг читается. Ключи не раскрываются — только факт их наличия."""
@@ -38,6 +44,7 @@ def health() -> dict[str, Any]:
         "model_alias": provider.model,
         "llm_key_present": provider.has_key(),
         "data_ready": clean_db_path().exists(),
+        "regions": _regions(),
     }
 
 
@@ -45,6 +52,8 @@ class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     # Как был понят прошлый вопрос (`understood` из прошлого ответа) — для уточнений «а по Казани?» (D-32)
     context: dict[str, Any] | None = None
+    # город пользователя (выбор в интерфейсе): «мои клиенты» — этот город (задание 13, п.6)
+    city: str | None = Field(default=None, max_length=80)
 
 
 @app.post("/ask")
@@ -52,7 +61,7 @@ def ask(req: AskRequest) -> dict[str, Any]:
     if not clean_db_path().exists():
         raise HTTPException(503, "нет данных: сначала `make build`")
     try:
-        return build_agent(provider_name()).ask(req.question, context=req.context).to_dict()
+        return build_agent(provider_name()).ask(req.question, context=req.context, city=req.city).to_dict()
     except ContextError as exc:
         raise HTTPException(422, f"контекст не принят: {exc}") from exc
 

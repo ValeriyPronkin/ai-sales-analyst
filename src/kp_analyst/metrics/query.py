@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from kp_analyst.detectors.gaps import PREFIX as GAP_PREFIX
+from kp_analyst.detectors.open_period import PREFIX as OPEN_PREFIX
 from kp_analyst.detectors.scale import FIXED_PREFIX
 from kp_analyst.etl.build import DEFAULT_OUT, UNKNOWN_REGION
 from kp_analyst.etl.normalize import load_dictionaries, norm_key
@@ -450,6 +451,9 @@ def query(
         caveats, estimates = _gap_notes(conn, flt_where, flt_params, month_from, month_to)
         caveats = caveats_pre + caveats
         caveats += _caveats(conn, where_sql, params, month_from, month_to, cov_min, cov_max, total, flt)
+        open_note = open_period_note(conn, where_sql, params, month_from, month_to, date_from, date_to)
+        if open_note:
+            caveats.insert(0, open_note)
         last_day = conn.execute("SELECT MAX(order_date) FROM sales").fetchone()[0]
         if date_to and last_day and date_to > last_day:
             d = dt.date.fromisoformat(last_day).strftime("%d.%m.%Y")
@@ -708,6 +712,49 @@ def _date_span(dates: list[str]) -> str:
     for a, b in spans:
         out.append(a.strftime("%d.%m.%Y") if a == b else f"{a.strftime('%d.%m')}–{b.strftime('%d.%m.%Y')}")
     return ", ".join(out)
+
+
+def _dmy(iso: str) -> str:
+    return f"{iso[8:10]}.{iso[5:7]}.{iso[:4]}"
+
+
+def open_period_note(
+    conn: sqlite3.Connection,
+    where_sql: str,
+    params: list[Any],
+    month_from: str | None,
+    month_to: str | None,
+    date_from: str | None,
+    date_to: str | None,
+) -> str | None:
+    """Период задевает незакрытый конец выгрузки (задание 13, п.1): сколько выручки среза — в «открытом» статусе."""
+    row = conn.execute(
+        "SELECT value, note FROM dq_findings WHERE class = 'open_period' ORDER BY period LIMIT 1"
+    ).fetchone()
+    if not row:
+        return None
+    status, note = row
+    span, share_tail, share_usual = [*note.split("|"), "", ""][:3]
+    t_from, t_to = span.split("..")
+    p_to = date_to or (f"{month_to}-31" if month_to else "9999-12-31")
+    p_from = date_from or (f"{month_from}-01" if month_from else "0000-01-01")
+    if p_to < t_from or p_from > t_to:
+        return None
+    amount, total = conn.execute(
+        "SELECT COALESCE(SUM(CASE WHEN CAST(s.status AS TEXT) = ? AND s.order_date BETWEEN ? AND ? "
+        f"THEN s.amount END), 0), COALESCE(SUM(s.amount), 0) FROM sales s WHERE {where_sql}",
+        [status, t_from, t_to, *params],
+    ).fetchone()
+    if not amount:
+        return None
+    share = f" — {float(amount) / float(total) * 100:.1f} % выручки периода".replace(".", ",") if total else ""
+    return (
+        f"{OPEN_PREFIX}: с {_dmy(t_from)} по {_dmy(t_to)} в выгрузке {float(share_tail) * 100:.0f} % строк — в статусе "
+        f"с кодом {status} (обычно {float(share_usual) * 100:.0f} %); он копится к концу выгрузки, возвратов по нему "
+        "не бывает — "
+        f"похоже, это заказы, ещё не отгруженные. В этом срезе на них {_rub(float(amount))} ₽{share}. Последний месяц "
+        "не закрыт: сравнивать его с прошлыми рано. Коды статусов в выгрузке не описаны — трактовка выведена из данных."
+    )
 
 
 SPIKE_PREFIX = "Всплеск возвратов"
