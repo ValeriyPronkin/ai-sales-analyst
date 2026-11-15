@@ -14,6 +14,8 @@
 | mypy | >=1.11 | MIT | dev: проверка типов |
 | pytest | >=8.3 | MIT | dev: тесты |
 | ruff | >=0.6 | MIT | dev: линтер и форматтер |
+| playwright | >=1.65 | Apache-2.0 | dev: автозапись видео (`scripts/record_video.py`), браузер Chromium ставится отдельно |
+| imageio-ffmpeg | >=0.8 | BSD-2-Clause | dev: ffmpeg для перевода записи webm → mp4 (без монтажа) |
 | hatchling | >=1.25 | MIT | сборка пакета |
 
 ## Прочие компоненты
