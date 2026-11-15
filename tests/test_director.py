@@ -102,3 +102,22 @@ def test_returns_to_prior_shipments_named_in_chat_numbers(plan_db: Path) -> None
     notes = [c for c in returns_breakdown(month_from="2025-02", month_to="2025-02").caveats if "другого периода" in c]
     assert notes and "к отгрузкам 2025-01" in notes[0]
     assert any("к отгрузкам 2025-01" in c for c in query(month_from="2025-02", month_to="2025-02").passport.caveats)
+
+
+def test_completeness_weekend_is_not_a_gap_real_gap_found(tmp_path: Path) -> None:
+    import pytest
+
+    from kp_analyst.etl.build import DEFAULT_SOURCE, build
+    from kp_analyst.etl.normalize import load_dictionaries
+    from kp_analyst.metrics.completeness import completeness
+
+    if not DEFAULT_SOURCE.exists():
+        pytest.skip("нет выгрузки task/data/sales.db")
+    db = tmp_path / "clean.db"
+    build([DEFAULT_SOURCE], db, load_dictionaries())
+    # февраль 2026: воскресенья без строк у складов — выходные, не пропуски (в eval модель приняла их за сбой)
+    feb = completeness(date_from="2026-02-01", date_to="2026-02-28", db=db)
+    assert feb.complete and all(not w["missing_days"] for w in feb.warehouses)
+    # пропуск выгрузки склада W03 в начале августа 2025 (O-13) — находится
+    aug = completeness(filters={"warehouse": "W03"}, date_from="2025-08-04", date_to="2025-08-10", db=db)
+    assert not aug.complete and len(aug.warehouses[0]["missing_days"]) == 6

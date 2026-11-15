@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from kp_analyst.detectors.gaps import find_gaps
+from kp_analyst.detectors.gaps import WORKDAY_SHARE, find_gaps
 from kp_analyst.metrics.query import (
     NOT_FOUND_PREFIX,
     QueryError,
@@ -117,7 +117,23 @@ def completeness(
                     (w, d_from, d_to),
                 )
             }
-            missing = [d for d in company_days if d not in days]
+            # рабочие дни недели склада — те, в которые он отгружал хотя бы в половине недель истории (как у
+            # детектора пропусков): воскресенье без строк — выходной, а не пропуск
+            hist_days = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT order_date FROM sales WHERE warehouse = ? AND order_date BETWEEN ? AND ?",
+                    (w, hist_from, hist_to),
+                )
+            ]
+            weeks = max(1, len({dt.date.fromisoformat(x).isocalendar()[:2] for x in hist_days}))
+            by_wd: dict[int, int] = {}
+            for x in hist_days:
+                wd = dt.date.fromisoformat(x).weekday()
+                by_wd[wd] = by_wd.get(wd, 0) + 1
+            workdays = {wd for wd, n in by_wd.items() if n >= WORKDAY_SHARE * weeks} or set(range(7))
+            expected = [d for d in company_days if dt.date.fromisoformat(d).weekday() in workdays]
+            missing = [d for d in expected if d not in days]
             ratios = []
             for d, n in days.items():
                 same = [(dt.date.fromisoformat(d) - dt.timedelta(days=7 * i)).isoformat() for i in range(1, 5)]
@@ -135,7 +151,7 @@ def completeness(
                 {
                     "warehouse": w,
                     "days_with_data": len(days),
-                    "days_expected": len(company_days),
+                    "days_expected": len(expected),
                     "missing_days": missing,
                     "gaps": [
                         {"date_from": g.date_from, "date_to": g.date_to, "days": g.days}
