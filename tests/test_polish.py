@@ -96,3 +96,13 @@ def test_season_only_with_number() -> None:
     assert season_with_number(ok, [sea]) == ok
     # без базы сезонности в расчёте — голое «сезонно» просто вырезается
     assert season_with_number("Спад сезонный. Ушли клиенты.", []) == "Ушли клиенты."
+
+
+def test_season_opposite_direction_not_explained() -> None:
+    from kp_analyst.agent.loop import season_with_number
+
+    # год назад тот же переход давал рост — сезон спад не объясняет вовсе (кадр 3 видео, когорта)
+    sea = {"seasonal": {"change_pct_per_month": 9.6, "now_change_pct_per_month": -78.4}}
+    out = season_with_number("Ушли клиенты. Отчасти это сезон.", [sea])
+    assert "+9,6 % в месяц, сейчас −78,4 % — сезон этот спад не объясняет." in out
+    assert "только эта часть" not in out
