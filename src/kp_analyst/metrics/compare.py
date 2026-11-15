@@ -40,7 +40,8 @@ FORMULA = (
     "наоборот; по клиентам «ушёл» — нет покупок окно месяцев (window_months) до конца данных, купил после B — "
     "вернулся, пауза короче окна — не отток. *_per_month — в среднем за месяц периода. С когортой — только "
     "клиенты, покупавшие в срезе когорты за её период; их выручка считается по всем менеджерам и складам. "
-    "year_ago — период B годом раньше в том же срезе: обычное ли это изменение."
+    "year_ago — период B годом раньше в том же срезе: обычное ли это изменение. seasonal — тот же переход A → B "
+    "годом раньше (сезонность): про сезон говори только с этим числом против нынешнего."
 )
 
 
@@ -62,6 +63,7 @@ class CompareResult:
     growth: float  # сумма изменений выросших групп в среднем за месяц (≥ 0)
     passport: dict[str, Any] = field(default_factory=dict)
     year_ago: dict[str, Any] | None = None  # B годом раньше: итог в месяц и изменение B к нему (П-21)
+    seasonal: dict[str, Any] | None = None  # тот же переход A → B годом раньше: обычная сезонность (задание 15, п.4)
 
 
 def _period(month_from: str, month_to: str) -> tuple[str, str]:
@@ -276,6 +278,17 @@ def compare(
                 "per_month": round(ya_pm, 2),
                 "b_vs_year_ago_pct": _pct(b.total / mb, ya_pm),
             }
+    seasonal = None
+    if not dated and cov_min and _shift12(a_from) >= cov_min and a.total and b.total:
+        sa = query(filters=filters, month_from=_shift12(a_from), month_to=_shift12(a_to), db=db, cohort=coh)
+        sb = query(filters=filters, month_from=_shift12(b_from), month_to=_shift12(b_to), db=db, cohort=coh)
+        if sa.lines and sb.lines:
+            seasonal = {
+                "a": {"month_from": _shift12(a_from), "month_to": _shift12(a_to)},
+                "b": {"month_from": _shift12(b_from), "month_to": _shift12(b_to)},
+                "change_pct_per_month": _pct(sb.total / mb, sa.total / ma),
+                "now_change_pct_per_month": _pct(b.total / mb, a.total / ma),
+            }
     missing = a.outcome == "no_entity"
     outcome = "no_entity" if missing else ("no_rows" if not a.lines and not b.lines else "ok")
     passport = {
@@ -336,6 +349,7 @@ def compare(
             "b_per_month": round(sum(r["b"] for r in new) / mb, 2),
         },
         year_ago=year_ago,
+        seasonal=seasonal,
         months_a=ma,
         months_b=mb,
         per_month={

@@ -26,6 +26,7 @@ from kp_analyst.agent.entities import (
     load_managers,
     resolve,
     resolve_manager,
+    tokens,
 )
 from kp_analyst.agent.numbers import Number, collect_sources, extract_numbers, mark_unverified, unverified_numbers
 from kp_analyst.agent.question import (
@@ -638,6 +639,42 @@ PLAN_MGR_SAID = re.compile(
 FORMAT_SAID = re.compile(r"долей|доли\s+вместо|смена\s+формата|формат\w*\s+записи", re.IGNORECASE)
 
 
+SEASON_SAID = re.compile(r"(?<![а-яё])сезон", re.IGNORECASE)
+_PCT_IN = re.compile(r"\d\s*%")
+
+
+def _pct_ru(v: float) -> str:
+    return f"{v:+.1f}".replace(".", ",").replace("-", "−")
+
+
+def season_with_number(text: str, payloads: list[dict[str, Any]]) -> str:
+    """«Часть спада сезонная» — только с числом (задание 15, п.4): предложение о сезоне без процента вырезается;
+    если в расчёте есть тот же переход годом раньше — строку с обоими числами пишет код."""
+    bare = [
+        m.group(0)
+        for line in text.splitlines()
+        for m in _SENTENCE.finditer(line)
+        if SEASON_SAID.search(m.group(0)) and not _PCT_IN.search(m.group(0))
+    ]
+    if not bare:
+        return text
+    kept = "\n".join(
+        "".join(m.group(0) for m in _SENTENCE.finditer(line) if m.group(0) not in bare).strip() or ""
+        if SEASON_SAID.search(line)
+        else line
+        for line in text.splitlines()
+    )
+    kept = re.sub(r"\n{3,}", "\n\n", kept).strip()
+    sea = next((p["seasonal"] for p in payloads if p.get("seasonal")), None)
+    if sea and sea.get("change_pct_per_month") is not None and sea.get("now_change_pct_per_month") is not None:
+        was, now = sea["change_pct_per_month"], sea["now_change_pct_per_month"]
+        line = f"Сезонность: год назад тот же переход давал {_pct_ru(was)} % в месяц, сейчас {_pct_ru(now)} %" + (
+            " — сезоном объясняется только эта часть, остальное — не сезон." if abs(now) > abs(was) else "."
+        )
+        kept = kept + "\n\n" + line
+    return kept
+
+
 def cut_sentences(text: str, pattern: re.Pattern[str]) -> str:
     """Вырезать предложения, где есть pattern (строку с той же мыслью пишет код)."""
     out_lines = []
@@ -870,6 +907,37 @@ MINE_HINT = (
     "«Мои» в вопросе — филиал пользователя: {city}. Считай с фильтром region = {city} и назови это в «Понял как»."
 )
 MINE_NO_CITY = "«Мои» — город не выбран: считаю по всем филиалам. Выберите свой город вверху страницы."
+CITY_HINT = (
+    "Город пользователя (выбран в интерфейсе): {city}. Другой город в вопросе не назван — считай с фильтром "
+    "region = {city} в любом инструменте и назови это в «Понял как»."
+)
+# Вопрос о всех филиалах сразу — выбранный город его не сужает (задание 15, п.1)
+CROSS_REGION = re.compile(
+    r"(?<![а-яё])(?:по\s+(?:регион|филиал|город)|(?:все|всех|всем|каждо\w*|разных)\s+(?:регион|филиал|город)"
+    r"|(?:между|сравни\w*)\s+(?:регион|филиал|город)|компани|в\s+целом|по\s+стране|итого?\s+по\s+всем)",
+    re.IGNORECASE,
+)
+
+
+def city_scope(question: str, city: str | None, region_words: set[str]) -> str | None:
+    """Город из интерфейса — срез любого расчёта, если вопрос не о другом городе и не о всех филиалах.
+    «Мои» — всегда по выбранному городу."""
+    if not city:
+        return None
+    if MINE_WORDS.search(question):
+        return city
+    if CROSS_REGION.search(question) or set(tokens(question)) & region_words:
+        return None
+    return city
+
+
+def _has_region_filter(tool: dict[str, Any]) -> bool:
+    props = tool["function"]["parameters"]["properties"]
+    flt = props.get("filters") or {}
+    return "region" in (flt.get("properties") or {})
+
+
+REGION_TOOLS = {t["function"]["name"] for t in TOOLS if _has_region_filter(t)}
 
 
 GROUP_REF = re.compile(r"(?<![а-яё])(?:этом|этого|этому|это|них|ними|им|их|этих|этим)(?![а-яё])", re.IGNORECASE)
@@ -1436,6 +1504,7 @@ def compare_payload(r: CompareResult) -> dict[str, Any]:
         "rows": r.rows,
         "lost": r.lost,
         **({"year_ago": r.year_ago} if r.year_ago else {}),
+        **({"seasonal": r.seasonal} if r.seasonal else {}),
         "new": r.new,
         "formula": r.passport["formula"],
         "filters": r.passport["filters"],
@@ -1651,11 +1720,26 @@ def _split_sources(payloads: list[dict[str, Any]]) -> tuple[list[float], list[fl
     return pm, other
 
 
+def _multi_month_total(payload: dict[str, Any]) -> bool:
+    """Выручка за период длиннее месяца без разбивки по месяцам: её числа — суммы за период, не «в месяц»."""
+    if payload.get("tool") or "total" not in payload or "month" in (payload.get("by") or []):
+        return False
+    period = payload.get("period") or {}
+    m_from, m_to = period.get("month_from"), period.get("month_to")
+    return not (m_from and m_to and m_from[:7] == m_to[:7])
+
+
 def per_month_mislabel(text: str, payloads: list[dict[str, Any]]) -> str | None:
     """Число с подписью «в месяц», которое совпадает только с суммой за период (задание 13, п.7)."""
     pm, other = _split_sources(payloads)
     if not pm:
-        return None  # в расчёте нет значений «в месяц» — сравнивать не с чем
+        # значений «в месяц» нет: «в месяц» у итога выручки за несколько месяцев — тоже ошибка (задание 15, п.2)
+        multi = [p for p in payloads if _multi_month_total(p)]
+        if not multi:
+            return None
+        _, pm_like = _split_sources(multi)
+        _, single = _split_sources([p for p in payloads if not _multi_month_total(p)])
+        pm, other = single, pm_like
     for n in extract_numbers(text):
         if not _PER_MONTH_TEXT.match(text[n.end : n.end + 16]):
             continue
@@ -1756,6 +1840,7 @@ class Agent:
     ) -> AskResult:
         qid = question_id or uuid.uuid4().hex[:12]
         self._city = city.strip() if city and city.strip() else None
+        self._scope: str | None = None
         started = self.clock()
         try:
             ctx = clean_context(context)
@@ -1868,6 +1953,9 @@ class Agent:
         city = getattr(self, "_city", None)
         if mine and city:
             messages.append({"role": "system", "content": MINE_HINT.format(city=city)})
+        self._scope = city_scope(question, city, known_word_forms([*index.regions, *dicts.regions]))
+        if self._scope and not mine:
+            messages.append({"role": "system", "content": CITY_HINT.format(city=self._scope)})
         payloads: list[dict[str, Any]] = []
         passports: list[dict[str, Any]] = []
         self._trace: list[str] = []
@@ -1966,6 +2054,8 @@ class Agent:
             short = fmt.split(" — ")[0].replace(f"{DISCOUNT_FORMAT_PREFIX}: ", "")
             line = f"Сначала о данных: {short} — это смена формата записи, а не бизнес; значения приведены."
             result.answer = line + "\n" + cut_sentences(result.answer, FORMAT_SAID)
+        if result.status in ("ok", "unverified"):
+            result.answer = season_with_number(result.answer, payloads)
         plan_alt = next((p["assumption"] for p in payloads if p.get("assumption")), None)
         if plan_alt and result.status in ("ok", "unverified"):
             # плана за период вопроса нет — взят ближайший год с планом; допущение пишет код (П-8, D-58)
@@ -1987,6 +2077,19 @@ class Agent:
         result.model = model or served_model(self.llm.provider_cfg)
         return result
 
+    def _scoped(self, name: str, fn: dict[str, Any]) -> dict[str, Any]:
+        """Город пользователя — в фильтр любого инструмента, где модель не задала регион (задание 15, п.1)."""
+        scope = getattr(self, "_scope", None)
+        if not scope or name not in REGION_TOOLS:
+            return fn
+        args = tool_args(fn.get("arguments"))
+        flt = args.get("filters") or {}
+        by = args.get("by")
+        by_region = by == "region" or (isinstance(by, list) and "region" in by)
+        if not isinstance(flt, dict) or flt.get("region") or by_region:
+            return fn
+        return {**fn, "arguments": {**args, "filters": {**flt, "region": [scope]}}}
+
     def _call_tool(
         self, call: dict[str, Any], payloads: list[dict[str, Any]], passports: list[dict[str, Any]]
     ) -> dict[str, Any]:
@@ -1995,6 +2098,7 @@ class Agent:
         if name not in TOOL_NAMES:
             return {"error": f"нет инструмента {name!r}; есть {', '.join(sorted(TOOL_NAMES))}"}
         try:
+            fn = self._scoped(name, fn)
             if name == TONNAGE_TOOL:
                 tr = run_tonnage(fn.get("arguments"))
                 payload = {"tool": TONNAGE_TOOL, **tr.payload()}

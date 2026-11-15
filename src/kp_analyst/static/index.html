@@ -100,8 +100,8 @@
       <button type="submit" id="send">Спросить</button>
     </form>
     <div class="convo"><span id="ctx">Новый разговор</span>
-      <span class="weekly"><select id="city" title="мой город: «мои клиенты» — по нему"><option value="">все города</option></select>
-      <input type="date" id="week" title="любой день недели; пусто — последняя неделя данных">
+      <span class="weekly"><select id="city" title="мой город: вопросы без другого города и «мои клиенты» — по нему"><option value="">все города</option></select>
+      <input type="text" id="week" inputmode="numeric" size="20" placeholder="неделя по дату: дд.мм.гггг" title="любой день недели, дд.мм.гггг; пусто — последняя неделя данных">
       <button type="button" id="weekly">Сводка недели</button>
       <button type="button" id="reset">Новый разговор</button></span></div>
     <details class="prod"><summary>Как это работает в проде и сколько стоит</summary>
@@ -214,13 +214,20 @@ function renderResult(card, question, r) {
 }
 
 async function weekly() {
-  const week = $("week").value;
+  // дата по-русски: дд.мм.гггг → ГГГГ-ММ-ДД для /summary
+  const raw = $("week").value.trim();
+  const m = raw.match(/^(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{4})$/);
+  const week = m ? `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}` : "";
   const card = document.createElement("div");
   card.className = "card";
   $("results").append(card);
   showContext();
   card.scrollIntoView({behavior: "smooth", block: "start"});
-  const title = "Сводка недели" + (week ? ` (${week.split("-").reverse().join(".")})` : "");
+  if (raw && !m) {
+    card.innerHTML = `<div class="q">Сводка недели</div><div class="wait">Дата не распознана: «${esc(raw)}». Нужно дд.мм.гггг, например 25.10.2026, или пусто — последняя неделя данных.</div>`;
+    return;
+  }
+  const title = "Сводка недели" + (week ? ` (по ${week.split("-").reverse().join(".")})` : "");
   const started = Date.now();
   const tick = () => { card.innerHTML = `<div class="q">${esc(title)}</div><div class="wait">Собираю… ${Math.round((Date.now() - started) / 1000)} с</div>`; };
   tick();
