@@ -241,6 +241,47 @@ def returns_breakdown(
             if set(flt) <= {"region", "reason"}
             else []
         )
+        if by == "reason":
+            # крупнейшие причины: кто возвращает и к каким отгрузкам — сразу, если причина — аномалия (задание 13, п.5)
+            orders = "(SELECT order_id, MIN(order_date) AS od FROM sales GROUP BY order_id)"
+            for row in rows[:3]:
+                code = row.get("reason")
+                if not code or code in ("пусто", "прочие"):
+                    continue
+                cw = f"{w} AND {_EXPR['reason']} = ?"
+                cp = [*params, code]
+                first_seen = conn.execute(
+                    "SELECT MIN(return_date), COUNT(*) FROM returns WHERE reason_code = ?", (code,)
+                ).fetchone()
+                od_from, od_to = conn.execute(
+                    f"SELECT MIN(o.od), MAX(o.od) FROM returns r JOIN {orders} o ON o.order_id = r.order_id WHERE {cw}",
+                    cp,
+                ).fetchone()
+                top_clients = [
+                    {"client": c, "region": reg, "amount": round(float(a), 2)}
+                    for c, reg, a in conn.execute(
+                        f"SELECT {_EXPR['client']} AS c, MAX(r.region), SUM(r.amount) {base} WHERE {cw} "
+                        "AND r.client_id IS NOT NULL GROUP BY c ORDER BY 3 DESC LIMIT 2",
+                        cp,
+                    )
+                ]
+                comment = conn.execute(
+                    "SELECT TRIM(comment), COUNT(*) FROM returns WHERE reason_code = ? AND TRIM(COALESCE(comment, '')) "
+                    "<> '' GROUP BY 1 ORDER BY 2 DESC LIMIT 1",
+                    (code,),
+                ).fetchone()
+                row["detail"] = {
+                    "first_seen": first_seen[0],
+                    "returns_ever": int(first_seen[1]),
+                    "shipments_from": od_from,
+                    "shipments_to": od_to,
+                    "top_clients": top_clients,
+                    **(
+                        {"comment_in_export": comment[0]}
+                        if comment and comment[1] >= 0.9 * first_seen[1] and len(comment[0]) <= 60
+                        else {}
+                    ),
+                }
         managers = (
             manager_info(conn, {str(r.get("manager")) for r in rows} | set(flt.get("manager", [])))
             if by == "manager" or "manager" in flt

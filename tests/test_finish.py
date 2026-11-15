@@ -9,14 +9,14 @@ from test_agent import make_agent, scripted, text, tool_call
 
 def test_not_computed_metric_refused_at_once(tmp_path: Path, clean_db: Path) -> None:
     agent, mock = make_agent(tmp_path, clean_db, scripted(text("не должно вызываться")))
-    r = agent.ask("Где у нас выросли скидки и упала цена за единицу?")
+    r = agent.ask("Где у нас упала цена за единицу?")
     assert r.status == "ok" and mock.calls == []  # без модели и инструментов
-    assert "Скидку я пока не считаю" in r.answer and "Цену за единицу я пока не считаю" in r.answer
-    assert "Могу посчитать" in r.answer
-    # если в вопросе есть и считаемое — решает модель
+    assert "Цену за единицу я пока не считаю" in r.answer and "Могу посчитать" in r.answer
+    # если в вопросе есть и считаемое — решает модель; скидку теперь считает инструмент (задание 13, п.2)
     from kp_analyst.agent.loop import not_computed_refusal
 
     assert not_computed_refusal("Выручка и скидки по Казани") is None
+    assert not_computed_refusal("Скидки почти перестали давать?") is None
 
 
 def test_tool_loop_without_any_result_is_honest_refusal(tmp_path: Path, clean_db: Path) -> None:
