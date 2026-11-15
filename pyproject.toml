@@ -11,7 +11,9 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "imageio-ffmpeg>=0.8.1",
     "mypy>=1.11",
+    "playwright>=1.65.2",
     "pytest>=8.3",
     "ruff>=0.6",
 ]
