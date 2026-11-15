@@ -320,7 +320,7 @@ def plan_to_date(p: Period, cfg: dict[str, Any], db: Path | None) -> dict[str, A
         "pct_net": pf.pct_net,
         "rows": rows,
         "versions": [v for v in pf.versions if v.get("effective")],
-        "passports": {"plan": pf.passport, "plan_ya": _passport(ya)},
+        "passports": {"plan": pf.passport, "plan_ya": {**_passport(ya), "total": ya.total}},
         "questions": {
             "plan": f"Выполнение плана {p.end[:7]} по филиалам к {end:%d.%m.%Y} и прогноз",
             "plan_ya": f"Выручка по филиалам с {ya_end.replace(day=1):%d.%m.%Y} по {ya_end:%d.%m.%Y}",
@@ -360,7 +360,7 @@ def week_changes(conn: sqlite3.Connection, p: Period, cfg: dict[str, Any], db: P
             }.items()
         }
         for k, r in runs.items():
-            passports[f"week_{dim}_{k}"] = _passport(r)
+            passports[f"week_{dim}_{k}"] = {**_passport(r), "total": r.total}
             total[k] = r.total
         vals = {k: {row[dim]: float(row["revenue"]) for row in r.rows} for k, r in runs.items()}
         for g in sorted(set(vals["cur"]) | set(vals["prev"])):

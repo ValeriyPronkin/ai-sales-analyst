@@ -213,13 +213,24 @@ async function weekly() {
       card.innerHTML = `<div class="q">${esc(title)}</div><div class="badge bad">${esc(typeof r.detail === "string" ? r.detail : "ошибка " + resp.status)}</div>`;
       return;
     }
-    const pass = (r.passports || []).map((x, i) =>
-      `<div class="pp"><b>${esc(x.title)}</b><button type="button" class="ask-chat" data-q="${esc(x.question)}">спросить в чате</button>` +
-      `<div class="meta">${esc(x.question)}</div>${renderPassport(x.passport, i + 1)}</div>`).join("");
+    // «Считал так» (задание 12): общее — один раз, дальше число строкой; подробности свёрнуты
+    const d = r.passports || {common: {}, numbers: []};
+    const c = d.common || {};
+    const exp = (c.source?.exports || []).map((e) => `${esc(e.file)} (sha256 ${esc(e.sha256)}…)`).join(", ");
+    const common = `<div class="pp"><dl>
+      <dt>Выручка</dt><dd>${esc(c.formula)}</dd>
+      <dt>Источник</dt><dd>${esc(c.source?.db)}, собрана ${esc(c.source?.built_at)}; выгрузка: ${exp}</dd>
+      <dt>Оговорки</dt><dd>${(c.caveats || []).length ? "<ul>" + c.caveats.map((x) => `<li>${esc(x)}</li>`).join("") + "</ul>" : "нет"}</dd>
+    </dl></div>`;
+    const nums = (d.numbers || []).map((x, i) => `<div class="pp"><b>${i + 1}. ${esc(x.title)}</b> · ${esc(x.period)} · <b>${esc(x.value)}</b>` +
+      `<button type="button" class="ask-chat" data-q="${esc(x.question)}">спросить в чате</button>` +
+      ((x.formula || x.sql) ? `<details><summary>подробнее</summary>${x.formula ? `<div>${esc(x.formula)}</div>` : ""}` +
+        (x.sql ? `<pre>${esc(x.sql)}\n-- параметры: ${esc(JSON.stringify(x.params))}</pre>` : "") + `</details>` : "") + `</div>`).join("");
+    const pass = common + nums;
     const cost = Number(r.cost_rub).toLocaleString("ru-RU", {maximumFractionDigits: 4});
     card.innerHTML = `<div class="answer">${renderAnswer(r.markdown)}</div>
       <div class="meta">${esc(r.model || "без модели")} · ${Number(r.seconds).toLocaleString("ru-RU")} с${r.cached ? " (готовая)" : ""} · ${cost} ₽</div>
-      <details><summary>Считал так (${(r.passports || []).length})</summary>${pass}</details>`;
+      <details><summary>Считал так (${(d.numbers || []).length} чисел)</summary>${pass}</details>`;
   } catch (e) {
     clearInterval(timer);
     card.innerHTML = `<div class="q">${esc(title)}</div><div class="badge bad">Сервис не ответил: ${esc(e.message)}</div>`;

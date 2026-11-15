@@ -69,7 +69,7 @@ def summary(week: str | None = None, refresh: bool = False) -> dict[str, Any]:
         r = build_summary(week, provider=provider_name(), refresh=refresh)
     except QueryError as exc:
         raise HTTPException(422, str(exc)) from exc
-    return {k: v for k, v in r.items() if k != "facts"}
+    return {k: v for k, v in r.items() if k not in ("facts", "passports_full")}
 
 
 @app.get("/", response_class=HTMLResponse)
