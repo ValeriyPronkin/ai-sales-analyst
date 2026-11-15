@@ -118,6 +118,8 @@ class QueryResult:
     passport: Passport
     clients: int = 0  # разных клиентов в срезе
     orders: int = 0  # разных заказов в срезе (средний чек, П-14)
+    # концентрация по всем группам (не только показанным): сколько крупнейших дают 50 / 80 / 90 % итога (задание 11)
+    concentration: dict[str, Any] | None = None
 
     def to_llm_payload(self) -> dict[str, Any]:
         """То, что уходит в LLM: агрегаты и паспорт. Строк данных здесь нет по построению."""
@@ -386,6 +388,7 @@ def query(
         groups = [dict(zip(names, r, strict=True)) for r in cur.fetchall()]
 
         total = sum(float(g["revenue"] or 0.0) for g in groups)
+        concentration = _concentration(groups, total) if len(by) == 1 and by != ["month"] else None
         lines = sum(int(g["lines"] or 0) for g in groups)
         rows = groups[:limit]
         if len(groups) > limit:
@@ -515,7 +518,26 @@ def query(
             f"{returns['unmatched_count']} на {rub} ₽ — "
             "к какому региону, клиенту или складу они относятся, не известно; в сумму возвратов выше не вошли."
         )
-    return QueryResult(outcome, "revenue", "RUB", round(total, 2), lines, by, rows, passport, clients, orders)
+    return QueryResult(
+        outcome, "revenue", "RUB", round(total, 2), lines, by, rows, passport, clients, orders, concentration
+    )
+
+
+def _concentration(groups: list[dict[str, Any]], total: float) -> dict[str, Any] | None:
+    """Сколько крупнейших групп дают 50 / 80 / 90 % итога; доля крупнейшей. Считает код по всем группам (D-29)."""
+    vals = sorted((float(g["revenue"] or 0.0) for g in groups), reverse=True)
+    vals = [v for v in vals if v > 0]
+    if not vals or total <= 0:
+        return None
+    out: dict[str, Any] = {"groups": len(vals), "top1_share_pct": round(vals[0] / total * 100, 1)}
+    acc, i = 0.0, 0
+    for share in (50, 80, 90):
+        while i < len(vals) and acc < total * share / 100:
+            acc += vals[i]
+            i += 1
+        out[f"groups_for_{share}_pct"] = i
+        out[f"groups_for_{share}_pct_share_of_groups"] = round(i / len(vals) * 100, 1)
+    return out
 
 
 def _caveats(

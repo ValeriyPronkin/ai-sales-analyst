@@ -100,6 +100,10 @@ def extract_numbers(text: str, *, skip_trivial: bool = True) -> list[Number]:
                 cands.append((float(digits + frac), 0.5))
         else:
             trailing = len(digits) - len(digits.rstrip("0")) if digits.strip("0") else 0
+            # «примерно 50 клиентов»: допуск ±5 совпадал со случайным полем (заказов строки — 48), и выдуманное
+            # число проходило (задание 11, п.1). Целое меньше 1000 без единицы — счёт, сверяется точно.
+            if not suf and int(digits) < 1000:
+                trailing = 0
             unit = 10.0**trailing * mult if not suf else mult
             cands.append((float(digits) * mult, unit / 2))
         out.append(Number(m.group(0).strip(), m.start(), m.end(), tuple(cands), is_pct))
