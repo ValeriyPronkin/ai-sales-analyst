@@ -29,6 +29,7 @@ packages = ["src/kp_analyst"]
 line-length = 120
 target-version = "py311"
 src = ["src", "scripts", "tests"]
+extend-exclude = ["kb"]  # локальная папка людей (не в git): задания и чужие образцы кода
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S", "RUF"]
