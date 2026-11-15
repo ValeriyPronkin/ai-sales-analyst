@@ -1,4 +1,4 @@
-.PHONY: setup install run build eval summary check lint types test stubs third-party secrets hooks smoke
+.PHONY: setup install run build eval summary video check lint types test stubs third-party secrets hooks smoke
 
 PORT ?= 8000
 
@@ -22,6 +22,11 @@ eval: install
 ## без WEEK — последняя неделя данных. Без модели: make summary NO_LLM=1. Готовая сводка берётся из build/summary/.
 summary: install
 	uv run $(if $(wildcard .env),--env-file .env,) python -m kp_analyst.summary $(if $(WEEK),--week $(WEEK),) $(if $(NO_LLM),--no-llm,)
+
+## Видео автозаписью (задание 14): VIDEO_Q6="вопрос со стороны" make video → build/video/take-*.mp4 и журнал кадров.
+## Нужен ключ модели в .env; браузер — один раз: uv run playwright install chromium. В CI не запускается.
+video: install
+	uv run $(if $(wildcard .env),--env-file .env,) python scripts/record_video.py
 
 ## Всё, что проверяет CI, кроме смоука в Docker
 check: lint types test stubs third-party secrets
