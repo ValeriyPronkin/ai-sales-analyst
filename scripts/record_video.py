@@ -4,9 +4,14 @@
 
 Скрипт поднимает сервис на отдельном порту (по умолчанию 8010), проходит 8 кадров в Chromium (Playwright) с записью
 окна, останавливает сервис по PID и переводит запись webm → mp4 без правки содержимого (тот же дубль, другой
-контейнер). Голоса нет — титры кадров плашкой вверху страницы. Вопросы набираются видимо. Вопрос кадра 6 даёт
+контейнер). Титры кадров — плашкой вверху страницы. Вопросы набираются видимо. Вопрос кадра 6 даёт
 человек перед запуском (`VIDEO_Q6`, D-27); в скрипте и в git его нет. Дубль длиннее 2:58 помечается «не годен» —
 резать нельзя, только переснять. Результат: `build/video/take-<время>.mp4` и журнал кадров `.json` рядом.
+
+Голос (задание 16, D-77): синтезируется до записи (`scripts/voice.py`, текст — `docs/VIDEO.md`); запись ждёт голос —
+кадр не кончается раньше, чем отзвучит его голос. После записи голос кладётся на фактическое время старта кадров
+одной дорожкой, видео копируется без перекодирования: `take-<время>-voice.mp4` рядом с немым. `VOICE=0` — без голоса;
+нет сети — немой дубль с предупреждением.
 """
 
 from __future__ import annotations
@@ -20,6 +25,9 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import voice as voice_mod
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / "build" / "video"
@@ -90,6 +98,8 @@ textarea, button { font-size: 18px !important; }
 #video-title { position: fixed; top: 0; left: 0; right: 0; z-index: 1000; padding: 12px 24px;
   background: #1d2330; color: #fff; font: 600 20px/1.35 system-ui, sans-serif; box-shadow: 0 2px 8px rgba(0,0,0,.25); }
 main { padding-top: 84px !important; }
+#video-note { position: fixed; bottom: 6px; right: 14px; z-index: 1000; font: 13px/1.3 system-ui, sans-serif;
+  color: #6b7280; background: rgba(255,255,255,.85); padding: 2px 8px; border-radius: 4px; }
 .prod { font-size: 17px !important; }
 .prod pre { font: 16px/1.4 Menlo, "DejaVu Sans Mono", Consolas, monospace !important; color: var(--text); }
 """
@@ -164,7 +174,21 @@ def ask(page: Any, question: str, title: str) -> float:
     return waited
 
 
-def run_take(q6: str, base: str) -> dict[str, Any]:
+VOICE_NOTE = "Голос — синтез речи; видео — один дубль без монтажа"
+
+
+def set_note(page: Any, text: str | None) -> None:
+    """Мелкая строка внизу кадра 1: честно о голосе и о дубле."""
+    page.evaluate(
+        """(t) => { let el = document.getElementById('video-note');
+        if (!t) { if (el) el.remove(); return; }
+        if (!el) { el = document.createElement('div'); el.id = 'video-note'; document.body.append(el); }
+        el.textContent = t; }""",
+        text,
+    )
+
+
+def run_take(q6: str, base: str, voice: dict[int, tuple[Path, float]] | None = None) -> dict[str, Any]:
     from playwright.sync_api import sync_playwright
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -178,6 +202,7 @@ def run_take(q6: str, base: str) -> dict[str, Any]:
             record_video_size={"width": W, "height": H},
         )
         page = ctx.new_page()
+        rec_start = time.monotonic()  # запись видео идёт с открытия страницы: от него — таймкоды голоса
         page.goto(base)
         page.add_style_tag(content=VIDEO_CSS)
         page.wait_for_selector("#quality:not([hidden])", timeout=20000)
@@ -185,6 +210,7 @@ def run_take(q6: str, base: str) -> dict[str, Any]:
         for fr in FRAMES:
             t0 = time.monotonic()
             set_title(page, fr["title"])
+            set_note(page, VOICE_NOTE if voice and fr["id"] == 1 else None)
             waits: list[float] = []
             if fr.get("reset"):
                 page.click("#reset")
@@ -223,8 +249,19 @@ def run_take(q6: str, base: str) -> dict[str, Any]:
                     page.wait_for_timeout(500)
                     page.mouse.wheel(0, 380)
                     page.wait_for_timeout(4500)
+            if voice and fr["id"] in voice:
+                # запись ждёт голос: кадр не кончается раньше, чем отзвучит его голос (+ пауза)
+                left = t0 + voice[fr["id"]][1] + voice_mod.TAIL_S - time.monotonic()
+                if left > 0:
+                    page.wait_for_timeout(int(left * 1000))
             log["frames"].append(
-                {"frame": fr["id"], "seconds": round(time.monotonic() - t0, 1), "waits": [round(w, 1) for w in waits]}
+                {
+                    "frame": fr["id"],
+                    "start_s": round(t0 - rec_start, 2),
+                    "seconds": round(time.monotonic() - t0, 1),
+                    "waits": [round(w, 1) for w in waits],
+                    **({"voice_s": round(voice[fr["id"]][1], 1)} if voice and fr["id"] in voice else {}),
+                }
             )
         total = time.monotonic() - take_start
         page.wait_for_timeout(1500)
@@ -260,6 +297,14 @@ def run_take(q6: str, base: str) -> dict[str, Any]:
             check=True,
         )
         log["video"] = str(mp4.relative_to(ROOT))
+        if voice:
+            voiced = OUT_DIR / f"take-{stamp}-voice.mp4"
+            starts = {f["frame"]: f["start_s"] for f in log["frames"]}
+            try:
+                voice_mod.mix(mp4, starts, voice, voiced)
+                log["video_voice"] = str(voiced.relative_to(ROOT))
+            except (voice_mod.VoiceError, subprocess.CalledProcessError) as exc:
+                log["voice_error"] = str(exc)
     (OUT_DIR / f"take-{stamp}.json").write_text(json.dumps(log, ensure_ascii=False, indent=1), encoding="utf-8")
     return log
 
@@ -269,10 +314,17 @@ def main() -> int:
     if not q6:
         print("нужен VIDEO_Q6: вопрос кадра 6 даёт человек прямо перед записью (D-27)", file=sys.stderr)
         return 2
+    voice = None
+    if os.environ.get("VOICE", "1") != "0":
+        try:
+            voice = voice_mod.prepare([fr["id"] for fr in FRAMES])
+            print("голос: " + ", ".join(f"кадр {f} — {d:.1f} с" for f, (_p, d) in sorted(voice.items())))
+        except voice_mod.VoiceError as exc:
+            print(f"ВНИМАНИЕ: голоса не будет ({exc}) — пишу немой дубль", file=sys.stderr)
     port = free_port(int(os.environ.get("VIDEO_PORT", "8010")))
     proc = start_service(port)
     try:
-        log = run_take(q6, f"http://127.0.0.1:{port}/")
+        log = run_take(q6, f"http://127.0.0.1:{port}/", voice)
     finally:
         proc.terminate()  # остановка по PID дочернего процесса (CLAUDE.md: не pkill)
         proc.wait(timeout=10)
@@ -282,6 +334,8 @@ def main() -> int:
         )
     verdict = "годен" if log["fit"] else "НЕ ГОДЕН — длиннее 2:58, переснимите (резать нельзя)"
     print(f"дубль {log['take']}: {log['total_s']} с — {verdict}; {log.get('video', 'видео не записано')}")
+    if voice:
+        print(f"с голосом: {log.get('video_voice') or 'не сведено — ' + log.get('voice_error', '?')}")
     return 0 if log["fit"] else 1
 
 
