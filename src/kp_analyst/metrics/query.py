@@ -34,6 +34,7 @@ RETURN_EXPR: dict[str, str] = {
     "warehouse": "r.warehouse",
     "channel": f"COALESCE(r.channel, '{UNKNOWN_REGION}')",
     "category": f"COALESCE(r.category, '{UNKNOWN_CATEGORY}')",
+    "product": "COALESCE((SELECT p.name FROM products p WHERE p.product_id = r.product_id), 'товар ' || r.product_id)",
     "month": "r.month",
 }
 RETURN_CATEGORY = RETURN_EXPR["category"]
@@ -50,6 +51,8 @@ DIMENSIONS: dict[str, str] = {
     "category": f"COALESCE(s.category, '{UNKNOWN_CATEGORY}')",
     "channel": f"COALESCE(s.channel, '{UNKNOWN_REGION}')",
     "client": f"'{CLIENT_PREFIX}' || s.client_id",
+    # товар — наименование из справочника номенклатуры (задание 11, п.6: товары в выгрузке есть, ~420 позиций)
+    "product": "COALESCE((SELECT p.name FROM products p WHERE p.product_id = s.product_id), 'товар ' || s.product_id)",
     "manager": f"'{MANAGER_PREFIX}' || COALESCE(s.manager_code, '?')",
     # за кем клиент записан в CRM сейчас (может отличаться от менеджера продажи, D-38)
     "crm_manager": f"'{MANAGER_PREFIX}' || COALESCE((SELECT cl.manager_code FROM clients cl "
@@ -118,6 +121,8 @@ class QueryResult:
     passport: Passport
     clients: int = 0  # разных клиентов в срезе
     orders: int = 0  # разных заказов в срезе (средний чек, П-14)
+    # концентрация по всем группам (не только показанным): сколько крупнейших дают 50 / 80 / 90 % итога (задание 11)
+    concentration: dict[str, Any] | None = None
 
     def to_llm_payload(self) -> dict[str, Any]:
         """То, что уходит в LLM: агрегаты и паспорт. Строк данных здесь нет по построению."""
@@ -386,6 +391,7 @@ def query(
         groups = [dict(zip(names, r, strict=True)) for r in cur.fetchall()]
 
         total = sum(float(g["revenue"] or 0.0) for g in groups)
+        concentration = _concentration(groups, total) if len(by) == 1 and by != ["month"] else None
         lines = sum(int(g["lines"] or 0) for g in groups)
         rows = groups[:limit]
         if len(groups) > limit:
@@ -452,6 +458,9 @@ def query(
         if not flt or set(flt) <= {"region", "month"}:
             caveats += spike_notes(conn, region_one, month_from, month_to, load_dictionaries().caveat_min_share)
         returns = _returns(conn, flt, month_from, month_to, date_from, date_to)
+        prior_note = None if coh else prior_returns_note(conn, flt, date_from or month_from, month_to, date_to, total)
+        if prior_note:
+            caveats.append(prior_note)
         if total > 0 and returns["amount"]:
             # доля возвратов к выручке того же среза и периода — считает код (I-09, D-49)
             returns["pct_of_revenue"] = round(returns["amount"] / total * 100, 2)
@@ -515,7 +524,26 @@ def query(
             f"{returns['unmatched_count']} на {rub} ₽ — "
             "к какому региону, клиенту или складу они относятся, не известно; в сумму возвратов выше не вошли."
         )
-    return QueryResult(outcome, "revenue", "RUB", round(total, 2), lines, by, rows, passport, clients, orders)
+    return QueryResult(
+        outcome, "revenue", "RUB", round(total, 2), lines, by, rows, passport, clients, orders, concentration
+    )
+
+
+def _concentration(groups: list[dict[str, Any]], total: float) -> dict[str, Any] | None:
+    """Сколько крупнейших групп дают 50 / 80 / 90 % итога; доля крупнейшей. Считает код по всем группам (D-29)."""
+    vals = sorted((float(g["revenue"] or 0.0) for g in groups), reverse=True)
+    vals = [v for v in vals if v > 0]
+    if not vals or total <= 0:
+        return None
+    out: dict[str, Any] = {"groups": len(vals), "top1_share_pct": round(vals[0] / total * 100, 1)}
+    acc, i = 0.0, 0
+    for share in (50, 80, 90):
+        while i < len(vals) and acc < total * share / 100:
+            acc += vals[i]
+            i += 1
+        out[f"groups_for_{share}_pct"] = i
+        out[f"groups_for_{share}_pct_share_of_groups"] = round(i / len(vals) * 100, 1)
+    return out
 
 
 def _caveats(
@@ -683,6 +711,49 @@ def _date_span(dates: list[str]) -> str:
 
 
 SPIKE_PREFIX = "Всплеск возвратов"
+PRIOR_PREFIX = "Возвраты к отгрузкам другого периода"
+
+
+def prior_returns_note(
+    conn: sqlite3.Connection,
+    flt: dict[str, list[str]],
+    period_from: str | None,
+    month_to: str | None,
+    date_to: str | None,
+    base: float,
+) -> str | None:
+    """Возвраты периода к отгрузкам раньше периода (D-72, задание 11, п.7): под вопросом выручка и план того периода.
+    Только если их больше доли answer.returns_note_share от выручки среза."""
+    if not period_from or base <= 0:
+        return None
+    start = period_from if len(period_from) == 10 else f"{period_from}-01"
+    where, params = ["r.return_date >= ?", "o.od < ?"], [start, start]
+    if date_to:
+        where.append("r.return_date <= ?")
+        params.append(date_to)
+    elif month_to:
+        where.append("r.month <= ?")
+        params.append(month_to)
+    for dim, values in flt.items():
+        if dim in RETURN_EXPR and dim != "month":
+            where.append(f"{RETURN_EXPR[dim]} IN ({','.join('?' * len(values))})")
+            params.extend(values)
+    orders = "(SELECT order_id, MIN(order_date) AS od FROM sales GROUP BY order_id)"
+    amount, first, last, region = conn.execute(
+        f"SELECT COALESCE(SUM(r.amount), 0), MIN(o.od), MAX(o.od), "
+        f"(SELECT r2.region FROM returns r2 JOIN {orders} o2 ON o2.order_id = r2.order_id "
+        f"WHERE r2.return_date >= ? AND o2.od < ? GROUP BY r2.region ORDER BY SUM(r2.amount) DESC LIMIT 1) "
+        f"FROM returns r JOIN {orders} o ON o.order_id = r.order_id WHERE {' AND '.join(where)}",
+        [start, start, *params],
+    ).fetchone()
+    if not amount or amount < load_dictionaries().returns_note_share * base:
+        return None
+    span = first[:7] if first[:7] == last[:7] else f"{first[:7]}..{last[:7]}"
+    where_txt = "" if "region" in flt or not region else f", больше всего — {region}"
+    return (
+        f"{PRIOR_PREFIX}: {_rub(amount)} ₽ возвратов периода относятся к отгрузкам {span}{where_txt} — под "
+        "вопросом выручка и выполнение плана того периода."
+    )
 
 
 def spike_notes(

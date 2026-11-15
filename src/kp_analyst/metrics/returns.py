@@ -25,6 +25,7 @@ from kp_analyst.metrics.query import (
     clean_db_path,
     dates_to_months,
     manager_info,
+    prior_returns_note,
     spike_notes,
 )
 
@@ -248,11 +249,18 @@ def returns_breakdown(
     finally:
         conn.close()
     caveats = []
+    conn = _connect(db or clean_db_path())
+    try:
+        note = prior_returns_note(conn, flt, date_from or month_from, month_to, date_to, revenue)
+    finally:
+        conn.close()
     if un_n:
         caveats.append(
             f"Возвраты за период на заказы не из выгрузки: {un_n} на {_rub(un_a)} ₽ — к региону, клиенту и "
             "менеджеру их не отнести; в разбивку по ним не вошли."
         )
+    if note:
+        caveats.append(note)
     pct = round(float(amount) / revenue * 100, 2) if revenue else None
     passport = {
         "metric": "returns",

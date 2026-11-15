@@ -31,9 +31,10 @@ def test_plan_fact_net_of_returns(plan_db: Path) -> None:  # noqa: F811
         83.3,
         75.0,
     )
-    # возврат Альфы пришёл в феврале, но он — к январской отгрузке: январь без вернувшихся отгрузок
+    # возврат Альфы (30) пришёл в феврале к январской отгрузке; 3 % отгрузок — ниже порога 5 %: поле «без
+    # вернувшихся отгрузок» модели не отдаётся (его путали с «по отгрузкам», задание 11)
     alfa = jan["Альфа"]
-    assert (alfa["returns"], alfa["returns_of_shipments"], alfa["pct_net_shipments"]) == (0.0, 30.0, 121.2)
+    assert alfa["returns"] == 0.0 and "pct_net_shipments" not in alfa
     feb = {r["region"]: r for r in plan_fact(month_from="2025-02", month_to="2025-02").rows}
     assert (feb["Альфа"]["returns"], feb["Альфа"]["returns_prior"]) == (30.0, 30.0)
     assert (feb["Альфа"]["prior_from"], feb["Альфа"]["prior_to"]) == ("2025-01", "2025-01")

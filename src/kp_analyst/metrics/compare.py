@@ -24,6 +24,7 @@ from kp_analyst.metrics.query import (
     _connect,
     _normalize_filters,
     clean_db_path,
+    dates_to_months,
     manager_info,
     months_in,
     query,
@@ -64,11 +65,28 @@ class CompareResult:
 
 
 def _period(month_from: str, month_to: str) -> tuple[str, str]:
+    """Период сравнения: оба месяца ГГГГ-ММ или оба дня ГГГГ-ММ-ДД (неделя к неделе, задание 11, п.4)."""
+    if month_from and month_to and len(month_from) == 10 and len(month_to) == 10:
+        dates_to_months(month_from, month_to, None, None)  # проверка формата и порядка
+        return month_from, month_to
     _check_month(month_from, "month_from")
     _check_month(month_to, "month_to")
     if not month_from or not month_to or month_from > month_to:
-        raise QueryError("период сравнения: нужны оба месяца ГГГГ-ММ, начало не позже конца")
+        raise QueryError("период сравнения: оба месяца ГГГГ-ММ или оба дня ГГГГ-ММ-ДД, начало не позже конца")
     return month_from, month_to
+
+
+def _days(d_from: str, d_to: str) -> int:
+    import datetime as _dt
+
+    return (_dt.date.fromisoformat(d_to) - _dt.date.fromisoformat(d_from)).days + 1
+
+
+def _shift364(d: str) -> str:
+    """Та же неделя год назад: −364 дня — те же дни недели."""
+    import datetime as _dt
+
+    return (_dt.date.fromisoformat(d) - _dt.timedelta(days=364)).isoformat()
 
 
 def _pct(new: float, old: float) -> float | None:
@@ -110,6 +128,11 @@ def compare(
         raise QueryError(f"сравнение по: {', '.join(d for d in DIMENSIONS if d != 'month')}")
     a_from, a_to = _period(a_from, a_to)
     b_from, b_to = _period(b_from, b_to)
+    dated = len(a_from) == 10
+    if dated != (len(b_from) == 10):
+        raise QueryError("периоды сравнения задаются одинаково: оба — месяцами или оба — днями")
+    if dated and _days(a_from, a_to) != _days(b_from, b_to):
+        raise QueryError("сравнение по дням — периоды одной длины (неделя к неделе, неполная неделя — по тем же дням)")
     limit = max(1, min(int(limit), MAX_LIMIT))
     db = db or clean_db_path()
     auto_note = None
@@ -126,28 +149,37 @@ def compare(
             "«нет покупок вообще», перешедшие к другому менеджеру не ушли."
         )
     if cohort and not (cohort.get("month_from") or cohort.get("month_to")):
-        cohort = {**cohort, "month_from": a_from, "month_to": a_to}  # по умолчанию когорта — из периода A
+        # по умолчанию когорта — из периода A
+        cohort = {**cohort, "month_from": a_from[:7], "month_to": a_to[:7]}
     coh = Cohort.parse(cohort)
-    a = query(filters=filters, month_from=a_from, month_to=a_to, db=db, cohort=coh)
-    b = query(filters=filters, month_from=b_from, month_to=b_to, db=db, cohort=coh)
+    if dated:
+        a = query(filters=filters, date_from=a_from, date_to=a_to, db=db, cohort=coh)
+        b = query(filters=filters, date_from=b_from, date_to=b_to, db=db, cohort=coh)
+    else:
+        a = query(filters=filters, month_from=a_from, month_to=a_to, db=db, cohort=coh)
+        b = query(filters=filters, month_from=b_from, month_to=b_to, db=db, cohort=coh)
     if auto_note:
         b.passport.caveats.insert(0, auto_note)
     cov_from, cov_to = a.passport.data_coverage["month_from"], a.passport.data_coverage["month_to"]
     # месяцы периода внутри данных: «с июня по сей день» не делится на месяцы, которых в выгрузке нет
-    ma = months_in(max(a_from, cov_from or a_from), min(a_to, cov_to or a_to))
-    mb = months_in(max(b_from, cov_from or b_from), min(b_to, cov_to or b_to))
-    ma, mb = max(ma, 1), max(mb, 1)
+    if dated:
+        ma = mb = 1  # периоды одной длины в днях: итоги сравнимы напрямую, «в месяц» = за период
+    else:
+        ma = months_in(max(a_from, cov_from or a_from), min(a_to, cov_to or a_to))
+        mb = months_in(max(b_from, cov_from or b_from), min(b_to, cov_to or b_to))
+        ma, mb = max(ma, 1), max(mb, 1)
 
     flt = _normalize_filters(filters)
     conn = _connect(db)
     try:
         sl = slice_where(conn, flt, None, None, coh)
         expr = DIMENSIONS[by]
+        col = "s.order_date" if dated else "s.month"
         sql = (
             f"SELECT {expr} AS {by}, "
-            "COALESCE(SUM(CASE WHEN s.month BETWEEN ? AND ? THEN s.amount END), 0) AS a, "
-            "COALESCE(SUM(CASE WHEN s.month BETWEEN ? AND ? THEN s.amount END), 0) AS b "
-            f"FROM sales s WHERE {sl.where_sql} AND (s.month BETWEEN ? AND ? OR s.month BETWEEN ? AND ?) "
+            f"COALESCE(SUM(CASE WHEN {col} BETWEEN ? AND ? THEN s.amount END), 0) AS a, "
+            f"COALESCE(SUM(CASE WHEN {col} BETWEEN ? AND ? THEN s.amount END), 0) AS b "
+            f"FROM sales s WHERE {sl.where_sql} AND ({col} BETWEEN ? AND ? OR {col} BETWEEN ? AND ?) "
             f"GROUP BY {expr}"
         )
         params = [a_from, a_to, b_from, b_to, *sl.params, a_from, a_to, b_from, b_to]
@@ -189,7 +221,14 @@ def compare(
     rows.sort(key=lambda r: abs(r["change_per_month"]), reverse=True)
     no_purchase_b = [r for r in rows if r["status"] == "ушёл"]
     window = load_dictionaries().churn_window_months
-    if by == "client" and no_purchase_b:
+    if by == "client" and dated:
+        # за неделю «ушёл» и «новый» не скажешь — окно оттока месяцы (D-56)
+        for r in rows:
+            if r["status"] == "ушёл":
+                r["status"] = "нет покупок во втором периоде"
+            elif r["status"] == "новый":
+                r["status"] = "не покупал в первом периоде"
+    elif by == "client" and no_purchase_b:
         # «Ушёл» (П-21, D-56) — нет покупок окно месяцев до конца данных; купил после B — вернулся;
         # пауза короче окна — не отток (нерегулярный покупатель)
         last_buy = _last_purchase(db, [str(r["client"]) for r in no_purchase_b])
@@ -221,12 +260,16 @@ def compare(
         shown.append(other)
 
     year_ago = None
-    ya_from, ya_to = _shift12(b_from), _shift12(b_to)
+    ya_from, ya_to = (_shift364(b_from), _shift364(b_to)) if dated else (_shift12(b_from), _shift12(b_to))
     cov_min = a.passport.data_coverage["month_from"]
-    if cov_min and ya_from >= cov_min:
-        ya = query(filters=filters, month_from=ya_from, month_to=ya_to, db=db, cohort=coh)
+    if cov_min and ya_from[:7] >= cov_min:
+        ya = (
+            query(filters=filters, date_from=ya_from, date_to=ya_to, db=db, cohort=coh)
+            if dated
+            else query(filters=filters, month_from=ya_from, month_to=ya_to, db=db, cohort=coh)
+        )
         if ya.lines:
-            ya_pm = ya.total / months_in(ya_from, ya_to)
+            ya_pm = ya.total / (1 if dated else months_in(ya_from, ya_to))
             year_ago = {
                 "month_from": ya_from,
                 "month_to": ya_to,
@@ -244,8 +287,9 @@ def compare(
         "metric": "revenue_change",
         "formula": FORMULA,
         "filters": flt,
-        "period": {"month_from": a_from, "month_to": b_to},
+        "period": {"month_from": a_from[:7], "month_to": b_to[:7]},
         "periods": {"a": {"month_from": a_from, "month_to": a_to}, "b": {"month_from": b_from, "month_to": b_to}},
+        "by_days": dated,  # периоды днями: per_month = за период целиком
         "data_coverage": a.passport.data_coverage,
         "lines": a.lines + b.lines,
         "groups": len(rows),

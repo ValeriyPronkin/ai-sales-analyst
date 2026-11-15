@@ -47,6 +47,7 @@ from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.llm import LLM, BudgetExceeded, ChatResponse, MockProvider, RawDataError, Usage
 from kp_analyst.metrics.clients import CLIENT_DIMS, ClientsResult, count_clients
 from kp_analyst.metrics.compare import CompareResult, compare
+from kp_analyst.metrics.completeness import completeness
 from kp_analyst.metrics.managers import ManagersResult, list_managers
 from kp_analyst.metrics.plan_fact import PLAN_DIMS, PlanFactResult, plan_fact
 from kp_analyst.metrics.query import (
@@ -71,6 +72,7 @@ COMPARE_TOOL = "compare_revenue"
 PLAN_TOOL = "plan_fact"
 CLIENTS_TOOL = "count_clients"
 MANAGERS_TOOL = "list_managers"
+COMPLETENESS_TOOL = "data_completeness"
 RETURNS_TOOL = "returns_breakdown"
 TONNAGE_TOOL = "query_tonnage"
 
@@ -146,10 +148,10 @@ TOOLS: list[dict[str, Any]] = [
                         "enum": [d for d in _DIM_LIST if d != "month"],
                         "description": "По чему разложить изменение.",
                     },
-                    "a_from": {"type": "string", "description": "Период A: первый месяц, ГГГГ-ММ."},
-                    "a_to": {"type": "string", "description": "Период A: последний месяц, ГГГГ-ММ."},
-                    "b_from": {"type": "string", "description": "Период B: первый месяц, ГГГГ-ММ."},
-                    "b_to": {"type": "string", "description": "Период B: последний месяц, ГГГГ-ММ."},
+                    "a_from": {"type": "string", "description": "Период A: первый месяц ГГГГ-ММ или день ГГГГ-ММ-ДД."},
+                    "a_to": {"type": "string", "description": "Период A: последний месяц ГГГГ-ММ или день ГГГГ-ММ-ДД."},
+                    "b_from": {"type": "string", "description": "Период B: первый месяц ГГГГ-ММ или день ГГГГ-ММ-ДД."},
+                    "b_to": {"type": "string", "description": "Период B: последний месяц ГГГГ-ММ или день ГГГГ-ММ-ДД."},
                     "filters": {
                         "type": "object",
                         "description": "Срез: измерение → значение или список значений.",
@@ -224,6 +226,40 @@ TOOLS: list[dict[str, Any]] = [
                         "type": "array",
                         "items": {"type": "integer"},
                         "description": "Окна «покупал за N месяцев», по умолчанию [3, 12].",
+                    },
+                    "month_from": {"type": "string", "description": "Новые клиенты: первый месяц периода, ГГГГ-ММ."},
+                    "month_to": {"type": "string", "description": "Новые клиенты: последний месяц периода, ГГГГ-ММ."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": COMPLETENESS_TOOL,
+            "description": (
+                "Полнота выгрузки: загружены ли все рабочие дни складов филиала (или склада) за период, пропуски, "
+                "последний день данных склада, строк в день против обычного. Для вопросов «филиал полностью "
+                "загружен?», «не доехала часть недели?», «это пропуск выгрузки или продажи?». Сбои цены, единиц, "
+                "дублей и скидок этот инструмент не ищет — они в оговорках выручки (caveats) со складом и городами."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filters": {
+                        "type": "object",
+                        "description": "Срез: region или warehouse → значение или список.",
+                        "properties": {"region": _FILTER_VALUE, "warehouse": _FILTER_VALUE},
+                        "additionalProperties": False,
+                    },
+                    "date_from": {
+                        "type": "string",
+                        "description": "Первый день, ГГГГ-ММ-ДД; по умолчанию — неделя до конца.",
+                    },
+                    "date_to": {
+                        "type": "string",
+                        "description": "Последний день, ГГГГ-ММ-ДД; по умолчанию — конец данных.",
                     },
                 },
                 "additionalProperties": False,
@@ -313,7 +349,16 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
-TOOL_NAMES = {TOOL_NAME, COMPARE_TOOL, PLAN_TOOL, CLIENTS_TOOL, MANAGERS_TOOL, RETURNS_TOOL, TONNAGE_TOOL}
+TOOL_NAMES = {
+    TOOL_NAME,
+    COMPARE_TOOL,
+    PLAN_TOOL,
+    CLIENTS_TOOL,
+    MANAGERS_TOOL,
+    RETURNS_TOOL,
+    TONNAGE_TOOL,
+    COMPLETENESS_TOOL,
+}
 
 SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьютора. Отвечаешь руководителям филиалов по-русски, коротко и по делу.
 
@@ -346,7 +391,9 @@ SYSTEM_PROMPT = """Ты — аналитик продаж дистрибьюто
 ничего не изменено.
 6. Месяцы — в формате ГГГГ-ММ. Если месяц в вопросе без года, возьми последний такой месяц в данных и назови \
 допущение. Период днями — неделя, «с 1 по 18 октября», «19–25.10» — date_from и date_to (ГГГГ-ММ-ДД) \
-в выручке и возвратах; «план к 18 октября», «успеваем ли» — plan_fact с date_to (факт с 1-го числа, прогноз \
+в выручке и возвратах; неделя к неделе, к той же неделе год назад — compare_revenue с днями (a_from..b_to \
+ГГГГ-ММ-ДД, периоды одной длины; per_month тогда — за период, «в месяц» не пиши); «план к 18 октября», \
+«успеваем ли» — plan_fact с date_to (факт с 1-го числа, прогноз \
 при текущем темпе: forecast, \
 on_track).
 7. Возвраты (поле returns, returns_a/returns_b) не вычтены из выручки: если поле есть, назови их сумму за тот же \
@@ -376,13 +423,19 @@ on_track).
 «их» — это клиенты когорты. Если cohort нет, «её/его» относится к focus из контекста.
 14. План и его выполнение — только plan_fact; сам план с фактом не сопоставляй. Если в результате есть versions \
 (несколько версий плана) — назови, какую версию взял (effective) и почему, и одной строкой выполнение по другой \
-версии (pct_if_used). Версии не складывай. Выполнение — за вычетом возвратов (pct_net, fact_net), рядом — по \
+версии (pct_if_used). Версии не складывай. outcome=forecast — месяц после конца данных: факта нет, назови план, \
+прогноз по темпу (forecast, forecast_pct, on_track) и год назад (ya_fact, plan_vs_ya_pct). Выполнение — за \
+вычетом возвратов (pct_net, fact_net), рядом — по \
 отгрузкам (pct): «82,7 % за вычетом возвратов, по отгрузкам 84,3 %». «Не выполнили» — группы с met = false. \
 Оговорки «Возвраты к отгрузкам другого периода» перескажи как есть, с их числами и периодами: какой план под \
 вопросом, пишет код; pct_net_shipments сам к другим периодам не относи. Плана по менеджерам, \
 клиентам и каналам нет (только регионы и категории) — если вопрос связывает план и менеджеров, скажи это прямо, \
 а «просел» меряй к прошлому периоду и назови это. \
-15. «Сколько клиентов / активных клиентов» — count_clients. Однозначного числа нет: назови одно число с явным \
+15. «Сколько клиентов (менеджеров, товаров…) дают 80 % выручки», «насколько зависим от крупных» — concentration \
+из query_revenue с by по этому измерению: считает по всем группам, а не по показанным. Своё «примерно» не называй. \
+«Сколько клиентов / активных клиентов» — count_clients; «новых клиентов за месяц» — count_clients с month_from \
+и month_to: new.first_purchase (первая покупка в периоде) и new.cards_created (карточка заведена в CRM) — \
+назови оба. Однозначного числа нет: назови одно число с явным \
 определением, остальные определения — по строке, и проблемы данных из caveats и mismatch (разнобой признака, \
 дубли по ИНН, расхождение признака с покупками). \
 16. «Сколько менеджеров», «кто работает» — list_managers: «сейчас» = working; уволенных назови отдельно с датой; \
@@ -392,7 +445,7 @@ on_track).
 претензии), — скажи прямо, что он отдельно не учитывается, и посчитай то, что есть. Подкатегории, которой нет \
 («фасованная крупа»), — возьми ближайшую категорию с допущением, назови трактовку и посчитай, а не переспрашивай.
 
-Регионы в данных: {regions}. Данные покрывают месяцы {coverage}.
+Регионы в данных: {regions}. Данные покрывают месяцы {coverage}. {today}
 
 Что есть в выгрузке (только названия и описания полей):
 {catalog}"""
@@ -718,6 +771,81 @@ def _pct_text(share: float) -> str:
     return f"{share * 100:.1f}".replace(".", ",")
 
 
+PLAN_WORDS = re.compile(r"план|выполн|успе[вюетл]|прогноз|темп|реальн", re.IGNORECASE)
+FUTURE_PLAN_HINT = (
+    "Месяц вопроса — {month}: он после конца данных, факта ещё нет, но план на него есть. Вызови plan_fact за {month}: "
+    "он даст план, прогноз по темпу последних 28 дней (forecast, forecast_pct, on_track) и тот же месяц прошлого года "
+    "(ya_fact, plan_vs_ya_pct). Допущение первой строкой напишет код — не повторяй его."
+)
+
+
+def future_plan_month(question: str, assumption: MonthAssumption | None) -> str | None:
+    """«Ноябрь выполним?», «план на ноябрь реальный?» при данных по октябрь: месяц без года после конца данных,
+    на который есть план, — это план этого года (задание 11, п.2), а не тот же месяц прошлого года."""
+    if not assumption or not assumption.absent or assumption.kind != "month" or not PLAN_WORDS.search(question):
+        return None
+    from kp_analyst.metrics.plan_fact import plan_months
+
+    months = plan_months()
+    return assumption.absent if assumption.absent in months else None
+
+
+# «Что мне важно знать, а я не спросил?», «на что обратить внимание?», «что странного в цифрах?» — открытый вопрос
+# директора: отвечаем тремя главными пунктами сводки недели, а не переспросом (задание 11, п.3)
+OPEN_QUESTION = re.compile(
+    r"(?:что|о\s+ч[её]м)[^?.!]{0,40}(?:важно|надо|нужно|стоит|следует)[^?.!]{0,20}знать"
+    r"|на\s+что[^?.!]{0,25}(?:обратить|посмотреть)[^?.!]{0,10}внимани"
+    r"|что[^?.!]{0,20}(?:странн|необычн|подозрительн)[^?.!]{0,30}(?:цифр|данн|продаж|выручк)"
+    r"|а\s+я\s+не\s+спросил|что\s+(?:сейчас\s+)?главное|какие\s+(?:сейчас\s+)?риски",
+    re.IGNORECASE,
+)
+ODD_WORDS = re.compile(r"странн|необычн|подозрительн", re.IGNORECASE)
+
+
+def _md_block(md: str, title: str) -> list[str]:
+    lines = md.splitlines()
+    for i, x in enumerate(lines):
+        if x.startswith(f"**{title}"):
+            out = [x]
+            for y in lines[i + 1 :]:
+                if not y.strip() or (y.startswith("**") and not y.startswith("**" + title)):
+                    break
+                out.append(y)
+            return out
+    return []
+
+
+def weekly_brief(question: str) -> AskResult | None:
+    """Короткая форма сводки недели: три главных пункта (их выбирает код), для «странного» — возвраты и проблемы
+    данных. Числа — из сводки, она же проверяет их; модель не вызывается."""
+    from kp_analyst.summary.build import build_summary
+
+    try:
+        r = build_summary(None, use_llm=False)
+    except (QueryError, ValueError, sqlite3.Error):
+        return None
+    md = r["markdown"]
+    head = md.splitlines()[0].strip("*").split("**")[0]
+    parts = [f"Понял как: открытый вопрос — отвечаю главным из сводки недели ({head.lower()}).", ""]
+    parts += _md_block(md, "Главное")
+    if ODD_WORDS.search(question):
+        for title in ("Возвраты", "Проблемы данных"):
+            block = _md_block(md, title)
+            if block:
+                parts += ["", *block]
+    parts += [
+        "",
+        "Полная сводка — кнопкой «Сводка недели»: план к дате, изменения недели, клиенты, менеджеры, возвраты.",
+    ]
+    return AskResult(
+        "",
+        "ok",
+        "\n".join(parts),
+        [x["passport"] for x in r.get("passports", [])],
+        trace=["Сводка недели: три главных пункта выбраны кодом по деньгам и срочности (D-71)"],
+    )
+
+
 def tool_payload(result: QueryResult) -> dict[str, Any]:
     """Что уходит в LLM: агрегаты, доли и смысловая часть паспорта. SQL и хэши — только человеку."""
     rows = []
@@ -747,6 +875,7 @@ def tool_payload(result: QueryResult) -> dict[str, Any]:
         "lines": result.lines,
         "by": result.by,
         "rows": rows,
+        **({"concentration": result.concentration} if result.concentration else {}),
         "formula": p.formula,
         "filters": p.filters,
         "period": p.period,
@@ -863,7 +992,11 @@ def clean_context(ctx: dict[str, Any] | None) -> dict[str, Any] | None:
     }
     cmp = ctx.get("compare")
     if cmp is not None:
-        if not isinstance(cmp, dict) or set(cmp) != set(COMPARE_KEYS) or not all(_month_ok(cmp[k]) for k in cmp):
+        if (
+            not isinstance(cmp, dict)
+            or set(cmp) != set(COMPARE_KEYS)
+            or not all(_month_ok(cmp[k]) or _date_ok(cmp[k]) for k in cmp)
+        ):
             raise ContextError("сравнение в контексте: a_from, a_to, b_from, b_to — ГГГГ-ММ")
         out["compare"] = {k: cmp[k] for k in COMPARE_KEYS}
     coh = ctx.get("cohort")
@@ -942,6 +1075,7 @@ METRIC_TEXT = {
     "managers": "менеджеры",
     "returns": "возвраты",
     "tonnage": "тоннаж",
+    "completeness": "полнота выгрузки",
 }
 # Метрики, которые может вернуть инструмент, — и только они допустимы в контексте разговора (Б-1, D-52)
 CONTEXT_METRICS = frozenset(METRIC_TEXT)
@@ -958,6 +1092,8 @@ _FILTER_TEXT = {
 
 
 def _range_text(mf: str, mt: str) -> str:
+    if len(mf) == 10:  # периоды днями (сравнение недель)
+        return f"{_day_text(mf)}–{_day_text(mt)}"
     if mf == mt:
         return _month_text(mf)
     if mf[:4] == mt[:4]:
@@ -1274,10 +1410,15 @@ def run_clients(arguments: str | dict[str, Any] | None) -> ClientsResult:
     args = tool_args(arguments)
     if not isinstance(args, dict):
         raise QueryError("аргументы инструмента — объект")
-    unknown = set(args) - {"filters", "windows"}
+    unknown = set(args) - {"filters", "windows", "month_from", "month_to"}
     if unknown:
         raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
-    return count_clients(filters=args.get("filters") or None, windows=args.get("windows") or None)
+    return count_clients(
+        filters=args.get("filters") or None,
+        windows=args.get("windows") or None,
+        month_from=args.get("month_from") or None,
+        month_to=args.get("month_to") or None,
+    )
 
 
 def plan_passport_empty(pf: PlanFactResult) -> dict[str, Any]:
@@ -1345,7 +1486,33 @@ def _system_prompt(cov_from: str | None, cov_to: str | None) -> str:
     regions = sorted(set(load_dictionaries().regions.values()))
     coverage = f"с {cov_from} по {cov_to}" if cov_from else "неизвестно (нет clean.db)"
     catalog = render(load_catalog(clean_db_path())) or "неизвестно (clean.db собрана без каталога — `make build`)"
-    return SYSTEM_PROMPT.format(regions=", ".join(regions), coverage=coverage, catalog=catalog)
+    return SYSTEM_PROMPT.format(regions=", ".join(regions), coverage=coverage, catalog=catalog, today=data_today())
+
+
+def data_today() -> str:
+    """«Сегодня» для данных — последний день выгрузки, одна дата на весь разговор (D-73); неделя — как в сводке."""
+    last = data_last_date()
+    if not last:
+        return ""
+    d = dt.date.fromisoformat(last)
+    mon = d - dt.timedelta(days=d.weekday())
+    sun = mon + dt.timedelta(days=6)
+    days = (d - mon).days + 1
+    prev_mon = mon - dt.timedelta(days=7)
+    prev_same = prev_mon + dt.timedelta(days=days - 1)
+    f = "%d.%m.%Y"
+    prev_sun = prev_mon + dt.timedelta(days=6)
+    week = (
+        f"неделя данных — {mon:{f}}–{d:{f}} ({days} дн. из 7, неполная): с прошлой неделей сравнивай по тем же дням "
+        f"({prev_mon:{f}}–{prev_same:{f}}), полная прошлая неделя — {prev_mon:{f}}–{prev_sun:{f}}"
+        if d < sun
+        else f"неделя данных — {mon:{f}}–{sun:{f}}, прошлая — {prev_mon:{f}}–{prev_sun:{f}}"
+    )
+    return (
+        f"Последний день данных — {d:{f}}: «сегодня», «к сегодня», «на текущий момент», «текущий темп» в вопросах о "
+        f"данных — это {d:{f}} (одна дата на весь разговор; план к дате — plan_fact с date_to={last}). Последняя "
+        f"{week}."
+    )
 
 
 def answer_issues(
@@ -1443,6 +1610,13 @@ class Agent:
         return result
 
     def _ask(self, qid: str, question: str, ctx: dict[str, Any] | None, started: float) -> AskResult:
+        if ctx is None and OPEN_QUESTION.search(question):
+            brief = weekly_brief(question)
+            if brief:
+                brief.question_id = qid
+                brief.seconds = round(self.clock() - started, 2)
+                brief.model = served_model(self.llm.provider_cfg)
+                return brief
         if ctx is not None and not inherits_context(question):
             # Полный самостоятельный вопрос — новый разговор: фильтры прошлого не подмешиваются (П-20, D-54)
             ctx = None
@@ -1498,6 +1672,11 @@ class Agent:
             )
         rel = relative_period(question, today_iso(), cov_from, cov_to)
         assumption = None if rel else month_from_context(question, (ctx or {}).get("month_from"), cov_from, cov_to)
+        future = future_plan_month(question, assumption)
+        if future:
+            # месяц после конца данных, на который есть план: это план и прогноз этого года, а не прошлый год
+            assumption = None
+            messages.append({"role": "system", "content": FUTURE_PLAN_HINT.format(month=future)})
         if rel:
             messages.append({"role": "system", "content": rel.hint()})
         if assumption:
@@ -1648,6 +1827,31 @@ class Agent:
                         "by": [],
                         "period": rr.period,
                         "caveats": rr.caveats,
+                    }
+                )
+                passports.append(hp)
+                self._trace.append(trace_line(hp))
+            elif name == COMPLETENESS_TOOL:
+                args = tool_args(fn.get("arguments"))
+                unknown = set(args) - {"filters", "date_from", "date_to"}
+                if unknown:
+                    raise QueryError(f"неизвестные аргументы: {', '.join(sorted(unknown))}")
+                cm = completeness(
+                    filters=args.get("filters") or None,
+                    date_from=args.get("date_from") or None,
+                    date_to=args.get("date_to") or None,
+                )
+                payload = {"tool": COMPLETENESS_TOOL, **cm.payload()}
+                hp = (
+                    {**cm.passport, "outcome": cm.outcome}
+                    if cm.passport
+                    else {
+                        "metric": "completeness",
+                        "outcome": cm.outcome,
+                        "filters": cm.filters,
+                        "by": [],
+                        "period": cm.period,
+                        "caveats": cm.caveats,
                     }
                 )
                 passports.append(hp)

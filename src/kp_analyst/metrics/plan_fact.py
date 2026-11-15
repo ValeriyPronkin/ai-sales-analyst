@@ -19,6 +19,7 @@ from kp_analyst.etl.normalize import load_dictionaries
 from kp_analyst.etl.plan import version_key
 from kp_analyst.metrics.query import (
     NOT_FOUND_PREFIX,
+    PRIOR_PREFIX,
     QueryError,
     _check_date,
     _check_month,
@@ -34,7 +35,6 @@ FORMULA = (
     "несколько версий плана, действует последняя по номеру версии, остальные показаны отдельно (versions). "
     "Версии не складываются."
 )
-PRIOR_PREFIX = "Возвраты к отгрузкам другого периода"
 RETURNS_FORMULA = (
     "Выполнение считается за вычетом возвратов (D-72): fact_net = отгружено (fact) − возвраты, пришедшие в этом "
     "периоде (по дате возврата, регион и категория — по строке продажи); pct_net — выполнение за вычетом возвратов, "
@@ -161,7 +161,8 @@ def _returns_caveats(
             )
             pr = next((x for x in prior.rows if (x.get(by) if by else None) == (name if by else None)), None)
             tail = (
-                f": план {span} — {_p(pr['pct'])} % по отгрузкам, без вернувшихся — {_p(pr['pct_net_shipments'])} %"
+                f": план {span} — {_p(pr['pct'])} % по отгрузкам, без вернувшихся — "
+                f"{_p(pr.get('pct_net_shipments', pr['pct']))} %"
                 if pr
                 else ""
             )
@@ -170,6 +171,116 @@ def _returns_caveats(
                 f"отгрузкам {span}; под вопросом выполнение плана того периода{tail}."
             )
     return out
+
+
+def plan_months(db: Path | None = None) -> set[str]:
+    """Месяцы, на которые в clean.db есть план (пусто — плана нет или базы нет)."""
+    path = db or clean_db_path()
+    if not path.exists():
+        return set()
+    conn = _connect(path)
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'plan'").fetchone():
+            return set()
+        return {r[0] for r in conn.execute("SELECT DISTINCT month FROM plan")}
+    finally:
+        conn.close()
+
+
+FUTURE_FORMULA = (
+    "Факта за месяц ещё нет (он после конца данных). Прогноз = выручка за последние 28 дней данных ÷ 28 × дней в "
+    "месяце (темп отгрузок; возвраты не вычтены). Год назад — факт того же месяца прошлого года (отгрузки). "
+    "Отношение плана к прошлому году — план ÷ факт года назад."
+)
+
+
+def _future_plan(
+    conn: sqlite3.Connection,
+    path: Path,
+    by: str | None,
+    flt: dict[str, list[str]],
+    months: list[str],
+    last_day: str,
+    plan_coverage: dict[str, str | None],
+) -> PlanFactResult:
+    pw, pp = _plan_where(flt, months)
+    group = f"{by}, " if by else ""
+    plan_rows = {
+        (r[0] if by else None): float(r[-1] or 0)
+        for r in conn.execute(
+            f"SELECT {group}SUM(amount) FROM plan WHERE effective = 1 AND {pw}" + (f" GROUP BY {by}" if by else ""), pp
+        )
+    }
+    end = dt.date.fromisoformat(last_day)
+    start = end - dt.timedelta(days=27)
+    pace = query(
+        "revenue",
+        filters=flt or None,
+        by=[by] if by else None,
+        date_from=start.isoformat(),
+        date_to=last_day,
+        db=path,
+        limit=50,
+    )
+    ya_from = f"{int(months[0][:4]) - 1}{months[0][4:]}"
+    ya_to = f"{int(months[-1][:4]) - 1}{months[-1][4:]}"
+    ya = query(
+        "revenue", filters=flt or None, by=[by] if by else None, month_from=ya_from, month_to=ya_to, db=path, limit=50
+    )
+    days = sum(calendar.monthrange(int(m[:4]), int(m[5:7]))[1] for m in months)
+    pace_by = {(r.get(by) if by else None): float(r["revenue"]) for r in pace.rows} if by else {None: pace.total}
+    ya_by = {(r.get(by) if by else None): float(r["revenue"]) for r in ya.rows} if by else {None: ya.total}
+    rows = []
+    for k in sorted(plan_rows, key=lambda x: str(x)):
+        pl = plan_rows[k]
+        fc = pace_by.get(k, 0.0) / 28 * days
+        yv = ya_by.get(k, 0.0)
+        rows.append(
+            {
+                **({by: k} if by else {}),
+                "plan": round(pl, 2),
+                "pace_28d": round(pace_by.get(k, 0.0), 2),
+                "forecast": round(fc, 2),
+                "forecast_pct": _pct(fc, pl),
+                "on_track": (fc >= pl) if pl else None,
+                "ya_fact": round(yv, 2),
+                "plan_vs_ya_pct": round((pl / yv - 1) * 100, 1) if yv else None,
+            }
+        )
+    rows.sort(key=lambda r: (r["forecast_pct"] is None, r["forecast_pct"] or 0))
+    total_plan = round(sum(plan_rows.values()), 2)
+    total_fc = round(sum(float(r["forecast"] or 0) for r in rows), 2)
+    total_ya = round(sum(float(r["ya_fact"] or 0) for r in rows), 2)
+    span = months[0] if len(months) == 1 else f"{months[0]}..{months[-1]}"
+    ya_span = ya_from if ya_from == ya_to else f"{ya_from}..{ya_to}"
+    assumption = (
+        f"{span}: факта ещё нет (данные по {end:%d.%m.%Y}); план {_rub(total_plan)} ₽; при темпе последних 28 дней — "
+        f"{_rub(total_fc)} ₽ ({_p(_pct(total_fc, total_plan))} % плана); {ya_span} был {_rub(total_ya)} ₽"
+        + (f" — план выше на {_p((total_plan / total_ya - 1) * 100)} %." if total_ya and total_plan > total_ya else ".")
+    )
+    period: dict[str, str | None] = {"month_from": months[0], "month_to": months[-1]}
+    passport = {
+        "metric": "plan_fact",
+        "formula": FUTURE_FORMULA,
+        "filters": flt,
+        "by": [by] if by else [],
+        "period": period,
+        "plan_coverage": plan_coverage,
+        "total": total_fc,
+        "plan": total_plan,
+        "pct": _pct(total_fc, total_plan),
+        "sql": pace.passport.sql,
+        "params": pace.passport.params,
+        "source": pace.passport.source,
+        "caveats": [assumption],
+        "versions": [],
+        "outcome": "forecast",
+    }
+    res = PlanFactResult(
+        "forecast", by, period, total_plan, 0.0, None, rows, [], months, plan_coverage, [assumption], flt, passport
+    )
+    res.assumption = assumption
+    return res
 
 
 def _p(v: float | None) -> str:
@@ -282,8 +393,12 @@ def plan_fact(
                 f"Факта за {', '.join(m for m in months if m not in fact_months)} ещё нет (продажи в выгрузке по "
                 f"{sales_cov}) — эти месяцы плана не сравниваются."
             )
+        future = [m for m in months if m not in fact_months]
         months = fact_months
         if not months:
+            if future and last_day:
+                # месяц после конца данных, на который есть план (задание 11, п.2): план, прогноз по темпу, год назад
+                return _future_plan(conn, path, by, flt, future, last_day, plan_coverage)
             empty.outcome = "no_rows"
             empty.caveats = caveats
             return empty
@@ -328,7 +443,8 @@ def plan_fact(
     )
     if len(months) != _span(months[0], months[-1]):
         caveats.append(f"План есть не за все месяцы периода; сравниваются {', '.join(months)}.")
-    caveats += [c for c in fact.passport.caveats if not c.startswith(NOT_FOUND_PREFIX)]
+    # своя оговорка о возвратах к другому периоду — подробнее (с числами плана того периода), общую не дублируем
+    caveats += [c for c in fact.passport.caveats if not c.startswith((NOT_FOUND_PREFIX, PRIOR_PREFIX))]
     fact_by = {(r.get(by) if by else None): float(r["revenue"]) for r in fact.rows} if by else {None: fact.total}
     keys = sorted(plan_rows, key=lambda k: str(k))
     outside = {k: v for k, v in fact_by.items() if k not in plan_rows and v}
@@ -370,6 +486,16 @@ def plan_fact(
             }
         )
     caveats += _returns_caveats(rows, by, path, flt, months, _prior_depth)
+    share = load_dictionaries().returns_note_share
+    for r in rows:
+        # «без вернувшихся отгрузок» — только где их заметно: иначе модель путала это число с «по отгрузкам»
+        if float(r["returned_later"]) < share * float(r["fact"] or 0) or not r["fact"]:
+            for k in ("returns_of_shipments", "returned_later", "pct_net_shipments"):
+                r.pop(k, None)
+        # то же для возвратов к отгрузкам раньше периода: мелкие модель называла «возвратами прошлого месяца»
+        if float(r["returns_prior"]) < share * float(r["fact"] or 0) or not r["fact"]:
+            for k in ("returns_prior", "prior_from", "prior_to"):
+                r.pop(k, None)
     if to_date:
         day = dt.date.fromisoformat(to_date)
         elapsed, days = day.day, calendar.monthrange(day.year, day.month)[1]

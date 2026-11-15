@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from kp_analyst.agent.loop import (
     CLIENTS_TOOL,
     COMPARE_TOOL,
+    COMPLETENESS_TOOL,
     CONTEXT_DROPPED,
     CONTEXT_METRICS,
     MANAGERS_TOOL,
@@ -35,6 +36,11 @@ FIRST: dict[str, tuple[str, dict[str, Any], str]] = {
     CLIENTS_TOOL: ("clients", {}, "Клиенты посчитаны."),
     MANAGERS_TOOL: ("managers", {}, "Менеджеры посчитаны."),
     TONNAGE_TOOL: ("tonnage", {"month_from": "2025-01", "month_to": "2025-02"}, "Тоннаж посчитан."),
+    COMPLETENESS_TOOL: (
+        "completeness",
+        {"filters": {"region": "Альфа"}, "date_from": "2025-02-03", "date_to": "2025-02-09"},
+        "Выгрузка проверена.",
+    ),
     RETURNS_TOOL: ("returns", {"by": "region", "month_from": "2025-01", "month_to": "2025-02"}, "Возвраты посчитаны."),
 }
 
