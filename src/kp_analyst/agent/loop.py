@@ -668,9 +668,13 @@ def season_with_number(text: str, payloads: list[dict[str, Any]]) -> str:
     sea = next((p["seasonal"] for p in payloads if p.get("seasonal")), None)
     if sea and sea.get("change_pct_per_month") is not None and sea.get("now_change_pct_per_month") is not None:
         was, now = sea["change_pct_per_month"], sea["now_change_pct_per_month"]
-        line = f"Сезонность: год назад тот же переход давал {_pct_ru(was)} % в месяц, сейчас {_pct_ru(now)} %" + (
-            " — сезоном объясняется только эта часть, остальное — не сезон." if abs(now) > abs(was) else "."
-        )
+        if was * now < 0 or (was == 0 and now != 0):
+            tail = f" — сезон этот {'спад' if now < 0 else 'рост'} не объясняет."  # год назад шло в другую сторону
+        elif abs(now) > abs(was):
+            tail = " — сезоном объясняется только эта часть, остальное — не сезон."
+        else:
+            tail = "."
+        line = f"Сезонность: год назад тот же переход давал {_pct_ru(was)} % в месяц, сейчас {_pct_ru(now)} %{tail}"
         kept = kept + "\n\n" + line
     return kept
 
