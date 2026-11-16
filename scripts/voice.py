@@ -33,6 +33,7 @@ CACHE = ROOT / "build" / "video" / "voice"
 PROBE_DIR = ROOT / "build" / "voice"
 YANDEX_URL = "https://tts.api.cloud.yandex.net/speech/v1/tts:synthesize"
 YANDEX_VOICE = "ermil"
+YANDEX_EMOTION = "good"  # выбор человека на слух (#21, D-78)
 YANDEX_SPEED = "1.0"
 YANDEX_RATE = 48000
 EDGE_VOICE = "ru-RU-DmitryNeural"
@@ -77,7 +78,7 @@ def engine() -> Engine:
                 "yandex",
                 os.environ.get("YANDEX_VOICE", YANDEX_VOICE),
                 os.environ.get("YANDEX_SPEED", YANDEX_SPEED),
-                os.environ.get("YANDEX_EMOTION") or None,
+                os.environ.get("YANDEX_EMOTION", YANDEX_EMOTION) or None,
             )
         print("ВНИМАНИЕ: нет YANDEX_TTS_API_KEY — голос edge-tts (ударения не задать)", file=sys.stderr)
     return Engine("edge", EDGE_VOICE, "+0%")

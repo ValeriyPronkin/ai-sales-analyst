@@ -61,8 +61,12 @@ def test_engine_without_key_falls_back_to_edge(monkeypatch) -> None:  # type: ig
     monkeypatch.delenv("VOICE_ENGINE", raising=False)
     assert voice.engine().name == "edge"
     monkeypatch.setenv("YANDEX_TTS_API_KEY", "test")
+    monkeypatch.delenv("YANDEX_VOICE", raising=False)
+    monkeypatch.delenv("YANDEX_EMOTION", raising=False)
     e = voice.engine()
-    assert (e.name, e.ext) == ("yandex", "wav")
+    assert (e.name, e.ext, e.voice, e.emotion) == ("yandex", "wav", "ermil", "good")  # выбор человека, #21
+    monkeypatch.setenv("YANDEX_EMOTION", "")
+    assert voice.engine().emotion is None  # пусто — нейтральный
 
 
 def test_mix_keeps_video_and_adds_one_track(tmp_path: Path) -> None:
